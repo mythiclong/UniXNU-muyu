@@ -1,0 +1,28 @@
+version = 1
+[boot]
+timeout = 3
+default = "xnu"
+[kits]
+autoload = false
+[[entry]]
+id = "xnu"
+title = "macOS 27.3 (26C5035r) - Xiaomi Pad 7 Pro (muyu, UFS linux)"
+type = "xnu"
+path = "Payloads/kernel.macho"
+initrd = "Payloads/scratch-data.img"
+args = "wdt=-1 muyu-root-partition=linux native-ufs-root=1 native-source-storage=1 native-ufs-mcq=0 data-persist=2 adsp=2 uke-sensors=0 usb=1 uke-usb3=1 usb-host=15 gpu-power=9 gpu-pool=2 gpu-metal=1 gpu-dcvs=1 gpu-dcvs-active=3 cpufreq=4 cpufreq-boost=0 apfs-boot-shim=1 gpu-addon=1 fb-gpu=1 dpu-scanout=2 dpu-ubwc=2 offline-hid-input=1 offline-hid-home=1 touch-split=1 touch-hid=1 touch=4 buttons=1 platform-sleep=1 keyboard=1 uke-mt2=0 acm=3 wifi=5 bluetooth=0 -v -uketextconsole debug=0x14a uke-gic=0 armcpu-spi-ipi=1 armcpu-edge=1 smp=1 edge-prime-cpu=7 use_contiguous_hint=0 vm-align-16k=1 -no_slto_panic uke-stall-off=1 timebase-hz=24000000 kt_fixed_zones=120 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-pm=1 offline-legacy-unit-scale=2 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 fb-bgra=1 fb-half=2 vsync=120 ethernet=1 backlight=1 aks=1 aks-sls=3 no-lc=1 cs-lazy=1 pmgr=2 disable-watchdogd=1 log=0 sheng-log=0"
+[[entry]]
+id = "reset"
+title = "Restart"
+type = "action"
+action = "reset"
+[[entry]]
+id = "shutdown"
+title = "Power off"
+type = "action"
+action = "shutdown"
+[[entry]]
+id = "tools"
+title = "Tools"
+type = "action"
+action = "tools"

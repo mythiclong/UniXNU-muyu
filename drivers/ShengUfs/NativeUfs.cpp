@@ -942,8 +942,6 @@ void NativeUfs::inspectContextBanks (void)
 // (RootTransportLayout.h), polled; interrupts stay masked. The DMA region is ordinary cached, physically contiguous kernel memory with
 // explicit cache maintenance around each command (the stream is mapped through the reserved
 // apps_smmu bypass context bank by smmuBypassStream, so physical addresses are used as-is).
-// Nothing here writes to the storage: only INQUIRY-class and READ(10) commands are built, plus
-// the single START STOP UNIT that wakes the device from the power-down the firmware left.
 // ======================================================================================
 namespace {
 #include "RootTransportLayout.h"
@@ -2060,7 +2058,7 @@ static uint32_t be32w (const uint8_t *at)
 }
 
 // ---- Persistent Data store window (data-persist) ----------------------------------------------------------
-// The only part of this driver that ever writes. The consumer (NativeRamBlock's overlay) asks for a window of the given
+// The consumer (NativeRamBlock's overlay) asks for a window of the given
 // size at the END of the userdata partition. Mode 1 (boot argument data-persist=1) only reads: it proves the window and
 // lets the consumer inspect its header. Mode 2 additionally opens the write window. A window is refused unless it lies inside
 // the partition, clear of the flashed root image plus a 4 MiB guard, and is at most a quarter of the partition.
@@ -2525,6 +2523,11 @@ extern "C" int native_ufs_log_panic (void)
   return gLogRegionBlocks != 0;
 }
 
+static void bootWindowReady (unsigned event);
+#if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
+extern "C" volatile uint32_t native_data_persist_state, native_data_persist_gpt;
+#endif
+
 // Re-read the GPT header and entry array and compare their CRCs with what was recorded at root start. 0 = unchanged.
 extern "C" unsigned native_ufs_store_gpt_check (void)
 {
@@ -2538,7 +2541,11 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
   // Reuses gScratch (LOCAL EDIT, b286): the entry array is bounded by 128 entries x 128 bytes, which is
   // exactly kScratchBytes, so the second 16 KiB static this used to keep is redundant.
   if (blocks > kScratchBytes / 4096 || hostRead4k (0, gStoreGeometry.entriesLba, blocks, gScratch) != kIOReturnSuccess) return 4;
-  return rootCrc32 (gScratch, gStoreGeometry.entryCount * 128) == gStoreGeometry.entriesCrc ? 0 : 5;
+  if (rootCrc32 (gScratch, gStoreGeometry.entryCount * 128) != gStoreGeometry.entriesCrc) return 5;
+#if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
+  if (gStoreOpen && native_data_persist_state == 2 && !native_data_persist_gpt) bootWindowReady (kBootDataReady);
+#endif
+  return 0;
 }
 
 // Root window requests, for the log (native_ufs_stats_text): their count, bytes and time from entry to the completion call (the wait
@@ -2561,6 +2568,7 @@ class NativeUfsBlock : public IOBlockStorageDevice {
   uint32_t bounceFree = 0;
   IOLock *windowLock = nullptr;   // guards bounceFree
   bool online = false;
+  bool bootWindow = false;
   uint8_t *takeBounce ()
   {
     IOLockLock (windowLock);
@@ -2606,6 +2614,7 @@ public:
 #endif
   const char *windowLabel () const { return label; }
   bool configure (const char *name, uint64_t absoluteOffset, uint64_t size);
+  bool configureBoot ();
   bool start (IOService *provider) override;
   void free () override;
   IOReturn doEjectMedia () override { return kIOReturnUnsupported; }
@@ -2614,16 +2623,19 @@ public:
   char *getVendorString () override { return const_cast<char *> ("Native"); }
   char *getProductString () override { return label; }
   char *getRevisionString () override { return const_cast<char *> ("1.0"); }
-  char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("UFS LUN 0 userdata window, read-only"); }
-  IOReturn reportBlockSize (UInt64 *value) override { *value = 512; return kIOReturnSuccess; }
+  char *getAdditionalDeviceInfoString () override { return const_cast<char *> (bootWindow ? "UniXNU Boot Window" : "UFS LUN 0 userdata window, read-only"); }
+  IOReturn reportBlockSize (UInt64 *value) override { *value = bootWindow ? MUYU_BLOCK_BYTES : 512; return kIOReturnSuccess; }
   IOReturn reportEjectability (bool *value) override { *value = false; return kIOReturnSuccess; }
-  IOReturn reportMaxValidBlock (UInt64 *value) override { *value = bytes / 512 - 1; return kIOReturnSuccess; }
+  IOReturn reportMaxValidBlock (UInt64 *value) override { *value = bootWindow ? MUYU_BOOT_BLOCKS - 1 : bytes / 512 - 1; return kIOReturnSuccess; }
   IOReturn reportMediaState (bool *present, bool *changed) override {
     *present = online; if (changed) *changed = false; return kIOReturnSuccess;
   }
   IOReturn reportRemovability (bool *value) override { *value = false; return kIOReturnSuccess; }
-  IOReturn reportWriteProtection (bool *value) override { *value = true; return kIOReturnSuccess; }
-  IOReturn doSynchronizeCache () override { return online ? kIOReturnSuccess : kIOReturnNotReady; }
+  IOReturn reportWriteProtection (bool *value) override { *value = !bootWindow; return kIOReturnSuccess; }
+  IOReturn doSynchronizeCache () override {
+    if (!online) return kIOReturnNotReady;
+    return bootWindow ? hostSyncCache () : kIOReturnSuccess;
+  }
   IOReturn doSynchronize (UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache (); }
   IOReturn getWriteCacheState (bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn setWriteCacheState (bool) override { return kIOReturnUnsupported; }
@@ -2672,6 +2684,20 @@ static void rootDiagnosticFailure (const char *reason)
   formatUfsRootDiagnostics (gRootDiagnosticText, sizeof (gRootDiagnosticText), gRootDiagnostic, reason);
   strlcat (gRootDiagnosticText, gRootMediaText, sizeof (gRootDiagnosticText));
   panic ("%s", gRootDiagnosticText);
+}
+
+bool NativeUfsBlock::configureBoot ()
+{
+  windowLock = IOLockAlloc ();
+  if (!windowLock) return false;
+  bounces[0] = static_cast<uint8_t *> (IOMalloc (kDataMax));
+  if (!bounces[0] || hostRead4k (0, MUYU_DATA_FIRST, 1, bounces[0]) != kIOReturnSuccess ||
+      !muyuDataHeader (bounces[0])) return false;
+  bounceFree = 1;
+  bootWindow = true;
+  bytes = MUYU_BOOT_BYTES;
+  strlcpy (label, "MUYUBOOT", sizeof (label));
+  return true;
 }
 
 bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint64_t size)
@@ -3137,6 +3163,24 @@ bool NativeUfsBlock::start (IOService *provider)
 IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
                                            IOStorageAttributes *, IOStorageCompletion *completion)
 {
+  if (bootWindow) {
+    if (!online || !gBootOpen || __atomic_load_n (&gUsbRootReady, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
+    if (!buffer || !completion || !completion->action || !muyuBootRange (block, count)) return kIOReturnBadArgument;
+    const auto direction = buffer->getDirection ();
+    if (direction != kIODirectionIn && direction != kIODirectionOut) return kIOReturnBadArgument;
+    struct Transport {
+      IOReturn transfer (bool write, uint64_t lba, uint32_t blocks, uint8_t *data) {
+        return write ? hostWrite4k (0, lba, blocks, data, true, true) : hostRead4k (0, lba, blocks, data);
+      }
+    } transport;
+    uint64_t done = 0;
+    uint8_t *bounce = takeBounce ();
+    IOReturn status = muyuBootTransfer (*buffer, transport, direction == kIODirectionOut, block, count, bounce, done);
+    giveBounce (bounce);
+    if (status == kIOReturnBadArgument && !done) return status;
+    completion->action (completion->target, completion->parameter, status, done);
+    return kIOReturnSuccess;
+  }
   if (!buffer || !completion || !completion->action || !count || block >= bytes / 512 ||
       count > bytes / 512 - block || buffer->getLength () < count * 512) {
     return kIOReturnBadArgument;
@@ -3325,6 +3369,48 @@ static bool gPendingAttached[4];
 static char gPendingUuid[4][37];
 static UfsRootPlan gPublicationPlan;
 static NativeUfs *gPendingProvider;
+static bool gMuyuLinux;
+static unsigned gBootReady;
+
+static bool muyuCapacity ()
+{
+  bool pooled;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  uint8_t command[10] = { 0x25 };
+  uint32_t scsi = 0;
+  bool valid = hostScsiDir (slot, 0, command, sizeof (command), 2, 8, 500000, &scsi) == kIOReturnSuccess &&
+               be32w (slot.data) == MUYU_LUN_BLOCKS - 1 && be32w (slot.data + 4) == MUYU_BLOCK_BYTES;
+  hostSlotGive (slot, pooled);
+  return valid;
+}
+
+static void publishBootWindow (void *, wait_result_t)
+{
+  if (!muyuCapacity ()) return;
+  NativeUfsBlock *device = OSTypeAlloc (NativeUfsBlock);
+  if (!device) return;
+  if (device->init (static_cast<OSDictionary *> (nullptr)) && device->configureBoot () && device->attach (gPendingProvider)) {
+    gBootOpen = true;
+    if (device->start (gPendingProvider)) {
+      IOLog ("NativeUfs: published MUYUBOOT (131072 x 4096, writable)\n");
+      return;
+    }
+    gBootOpen = false;
+    device->detach (gPendingProvider);
+  }
+  device->release ();
+  IOLog ("NativeUfs: MUYUBOOT unavailable\n");
+}
+
+static void bootWindowReady (unsigned event)
+{
+  if (!muyuPublicationReady (gBootReady, event) || !gMuyuLinux || !gHost.ready || !gStoreGeometry.valid ||
+      __atomic_load_n (&gUsbRootReady, __ATOMIC_ACQUIRE) || !gStoreOpen || storeMode () != 2 ||
+      !muyuBootGeometry (gStoreGeometry.first, gStoreGeometry.last, gStoreGeometry.imageBytes,
+                         gStoreFirst, gStoreBlocks, reserveBlocks ())) return;
+  thread_t thread = nullptr;
+  if (kernel_thread_start (publishBootWindow, nullptr, &thread) == KERN_SUCCESS) thread_deallocate (thread);
+}
 
 static bool mediaWithUuidExists (const char *uuid, NativeUfsBlock *window)
 {
@@ -3439,6 +3525,7 @@ static void publishThread (void *, wait_result_t)
     // dereference it here. The media-failure object is deliberately retained.
     rootDiagnosticFailure (reason);
   }
+  if (result.phase == UfsRootPhase::Complete) bootWindowReady (kBootRootsReady);
   gPendingProvider->release ();  // Balanced with successful thread dispatch.
 }
 
@@ -4345,6 +4432,7 @@ bool NativeUfs::publishLayout (void *layoutPtr, IOService *provider, bool alread
   // Prepare all windows or publish none. Diagnostics never decide policy.
   gPending = 0;
   gPendingProvider = this;
+  gMuyuLinux = !alreadyStarted && layout->muyuLinux;
   struct Operations {
     NativeUfs *owner;
     RootLayout *layout;

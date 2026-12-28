@@ -2,6 +2,7 @@
 // Shared production command path. Included inside the root transport namespace.
 // The host harness replaces only MMIO, DMA synchronization, clock and lock primitives.
 // One command slot (RootTransportLayout.h): its request list entry, command descriptor and data area.
+#include "BootWindow.h"
 struct UfsSlot {
   unsigned index;
   uint32_t entry, bit;     // request list entry and its doorbell bit
@@ -78,7 +79,7 @@ static uint32_t loadBe32 (const uint8_t *at)
 
 // Issue the UPIU already placed in the slot's command descriptor through its request list entry. `direction` is
 // the UTRD data direction (0 none, 1 from host, 2 to host). Direction 1 is reachable only through hostWrite4k, which
-// confines it to the persistent store window. Returns the overall command status
+// checks the selected window. Returns the overall command status
 // (0 = completed) in *ocs. Timeout/fatal status quarantines the allocation. Commands of different slots run concurrently:
 // each touches only its own entry, descriptor and data area, and rings only its own doorbell bit (writing 0 bits has no effect).
 // hostSubmit's halves: hostIssue rings the doorbell (*deadline: when the command times out); hostAwait polls for its completion.
@@ -608,9 +609,7 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
 }
 
 // ---- Persistent store and log windows ------------------------------------------------------------------------------
-// The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
-// each opened once by its integration after it has proved that the window lies inside the userdata partition and clear of the
-// root image; every write is checked against them again here, so nothing outside them can be written even if a caller is wrong.
+static bool gBootOpen = false;
 static bool gStoreOpen = false, gLogOpen = false;
 static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0;
 
@@ -641,9 +640,10 @@ static bool hostStoreOpen (uint64_t first, uint64_t blocks)
 }
 
 // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; the range must lie inside one open window.
-static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
+static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false, bool boot = false)
 {
-  if (!gHost.ready || !src || !blocks || blocks > kXferMax / 4096 || lun != 0 || !hostInWindow (lba, blocks)) {
+  if (!gHost.ready || !src || !blocks || blocks > kXferMax / 4096 || lun != 0 ||
+      !(boot ? gBootOpen && muyuBootLba (lba, blocks) : hostInWindow (lba, blocks))) {
     return kIOReturnBadArgument;
   }
   UfsPrd prd[kMaxPrds];
@@ -651,7 +651,7 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
   if (!prds && blocks > kDataMax / 4096) {
     for (uint32_t done = 0; done < blocks; done += kDataMax / 4096) {
       const uint32_t chunk = blocks - done > kDataMax / 4096 ? kDataMax / 4096 : blocks - done;
-      IOReturn status = hostWrite4k (lun, lba + done, chunk, static_cast<const uint8_t *> (src) + uint64_t (done) * 4096, fua);
+      IOReturn status = hostWrite4k (lun, lba + done, chunk, static_cast<const uint8_t *> (src) + uint64_t (done) * 4096, fua, boot);
       if (status != kIOReturnSuccess) return status;
     }
     return kIOReturnSuccess;

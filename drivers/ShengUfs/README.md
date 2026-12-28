@@ -36,3 +36,17 @@ a wired cache for authenticated table pages read on demand. Set
 ## Persistent Data and logs
 
 RamBlock can write Data through `native_ufs_store_write_cached` and make it durable through `native_ufs_store_sync`. Uke's log writer sets FUA on its own writes, keeping log durability independent of the Data cache flush schedule.
+
+## Muyu boot window
+
+On the 26C5035r `linux` layout, verified root publication and RamBlock's
+post-resume GPT check jointly trigger a background check. The device needs
+the pinned GPT identity and manifest, canonical LUN capacity, 56 GiB overlay
+geometry, 1 GiB reserve and a valid SHNGDATA header. Failure suppresses only
+the extra device. No boot delay or disk number is configured.
+
+`Native MUYUBOOT Media` exposes 131072 native 4096-byte blocks at byte
+offset `0x500000000` in `linux`. Only this instance bypasses verified root
+reads; its writes use a separate WRITE(10) range check and FUA. Format the
+whole child as FAT32 without a partition map. Keep `MuyuLayout.h` identical
+to UkeUfsDxe's copy; the workspace host suite checks this before testing.

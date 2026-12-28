@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#include "MuyuLayout.h"
 // Shared production parser. Requires hostRead4k, SHA256, diagnostics and C memory primitives.
 // ---- LUN 0 GPT and the root-image manifest -------------------------------------------------
 struct RootWindow {
@@ -10,6 +11,7 @@ struct RootWindow {
 };
 
 struct RootLayout {
+  bool muyuLinux;
   uint64_t userdataFirst, userdataLast;   // 4096-byte LBAs on LUN 0
   uint64_t imageBytes;                    // size of the flashed root image from the manifest (0 when none)
   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
@@ -68,6 +70,12 @@ static bool rootEntryUsed (const uint8_t *entry)
   uint8_t used = 0;
   for (unsigned i = 0; i < 16; ++i) used |= entry[i];
   return used != 0;
+}
+
+static bool muyuDataHeader (const uint8_t *header)
+{
+  return !memcmp (header, "SHNGDATA", 8) && le32 (header + 8) == 1 && le32 (header + 12) == 64 &&
+         le64 (header + 16) == MUYU_DATA_PAGES && rootCrc32 (header, 60) == le32 (header + 60);
 }
 
 static void parseRootManifest (RootLayout *layout, uint64_t partitionBytes)
@@ -204,6 +212,9 @@ static bool findRootLayout (RootLayout *layout, const char **why, const char *pa
     return false;
   }
   bool found = false;
+  bool exact = !strcmp (partition, "linux") && headerBytes == 92 && backup == MUYU_LUN_BLOCKS - 1 && entriesLba == 2;
+  static const uint8_t linuxType[] = { 0xaf,0x3d,0xc6,0x0f,0x83,0x84,0x72,0x47,0x8e,0x79,0x3d,0x69,0xd8,0x47,0x7d,0xe4 };
+  static const uint8_t linuxId[] = { 0x1c,0x01,0x1a,0xd1,0xe4,0x5b,0xc1,0x49,0x8e,0x55,0x26,0xe8,0x01,0xfa,0x49,0x0a };
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
     if (!rootEntryUsed (entry)) continue;
@@ -226,7 +237,10 @@ static bool findRootLayout (RootLayout *layout, const char **why, const char *pa
         break;
       }
     }
+    if (match != (memcmp (entry + 16, linuxId, sizeof (linuxId)) == 0)) exact = false;
     if (match) {
+      if (index != 32 || memcmp (entry, linuxType, sizeof (linuxType)) || (le64 (entry + 48) & (2ULL | (1ULL << 60))))
+        exact = false;
       if (found) {
         *why = "duplicate root partition";
         return false;
@@ -249,5 +263,10 @@ static bool findRootLayout (RootLayout *layout, const char **why, const char *pa
     return false;
   }
   parseRootManifest (layout, (layout->userdataLast - layout->userdataFirst + 1) * 4096ULL);
+  static const uint8_t manifest[] = {
+    0x7f,0xe4,0x87,0x8a,0x7b,0xf2,0x51,0xfc,0x9c,0xb6,0xa7,0x39,0xfa,0xb0,0x8e,0x22,
+    0xdb,0x71,0x21,0x33,0xa2,0x4c,0xa6,0x1d,0x8f,0x95,0xb0,0x7f,0xd2,0x05,0xf2,0x76
+  };
+  layout->muyuLinux = exact && !layout->manifestStatus && !memcmp (gScratch + 4064, manifest, sizeof (manifest));
   return true;
 }
