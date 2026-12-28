@@ -308,7 +308,7 @@ struct DisplayWatch {
     uint32_t globalTarget;
     uint32_t useSurface;
     uint32_t armed;
-    uint32_t seq;
+    uint32_t nextGeneration;
     uint32_t inFlight;
     uint32_t lastSeq;
     uint32_t lastValid;
@@ -351,10 +351,9 @@ void resetDisplayProgress()
     __atomic_fetch_add(&gDisplayWatch.lastSeq,1u,__ATOMIC_RELEASE);
 }
 
-void fireDisplayWatchIfClaimed()
+void fireDisplayWatchIfClaimed(uint32_t generation)
 {
-    uint32_t expected=1u;
-    if(!__atomic_compare_exchange_n(&gDisplayWatch.armed,&expected,0u,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))
+    if(!__atomic_compare_exchange_n(&gDisplayWatch.armed,&generation,0u,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))
         return;
     // Dekker SEQ_CST pair with unregister: either unregister sees inFlight>0 and waits, or we see cb==nullptr.
     __atomic_fetch_add(&gDisplayWatch.inFlight,1u,__ATOMIC_SEQ_CST);
@@ -381,17 +380,19 @@ extern "C" void native_adreno_disarm_display_watch(void)
 {
     __atomic_store_n(&gDisplayWatch.armed,0u,__ATOMIC_RELEASE);
 }
-extern "C" void native_adreno_arm_display_watch(uint32_t r0Target,uint32_t r1Target,uint32_t globalTarget,bool useSurface)
+void NativeAdrenoSubmit::armDisplayWatch(uint32_t r0Target,uint32_t r1Target,uint32_t globalTarget,bool useSurface)
 {
     __atomic_store_n(&gDisplayWatch.armed,0u,__ATOMIC_RELEASE);
-    __atomic_fetch_add(&gDisplayWatch.seq,1u,__ATOMIC_ACQ_REL);
+    uint32_t generation=__atomic_add_fetch(&gDisplayWatch.nextGeneration,1u,__ATOMIC_ACQ_REL);
+    if(!generation)generation=__atomic_add_fetch(&gDisplayWatch.nextGeneration,1u,__ATOMIC_ACQ_REL);
     __atomic_store_n(&gDisplayWatch.r0Target,r0Target,__ATOMIC_RELAXED);
     __atomic_store_n(&gDisplayWatch.r1Target,r1Target,__ATOMIC_RELAXED);
     __atomic_store_n(&gDisplayWatch.globalTarget,globalTarget,__ATOMIC_RELAXED);
     __atomic_store_n(&gDisplayWatch.useSurface,useSurface?1u:0u,__ATOMIC_RELAXED);
-    __atomic_fetch_add(&gDisplayWatch.seq,1u,__ATOMIC_RELEASE);
-    __atomic_store_n(&gDisplayWatch.armed,1u,__ATOMIC_RELEASE);
+    __atomic_store_n(&gDisplayWatch.armed,generation,__ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    checkDisplayWatchLockFree();
+    if(__atomic_load_n(&gDisplayWatch.armed,__ATOMIC_ACQUIRE)!=generation)return;
     for(unsigned attempt=0;attempt<4;++attempt) {
         const uint32_t ls1=__atomic_load_n(&gDisplayWatch.lastSeq,__ATOMIC_ACQUIRE);
         if(ls1&1u)continue;
@@ -404,7 +405,7 @@ extern "C" void native_adreno_arm_display_watch(uint32_t r0Target,uint32_t r1Tar
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if(__atomic_load_n(&gDisplayWatch.lastSeq,__ATOMIC_ACQUIRE)!=ls1)continue;
         if(displayWatchReached(r0Target,r1Target,globalTarget,useSurface,done,retired))
-            fireDisplayWatchIfClaimed();
+            fireDisplayWatchIfClaimed(generation);
         break;
     }
 }
@@ -415,22 +416,21 @@ void NativeAdrenoSubmit::checkDisplayWatch(bool forceWake)
     const bool known=fenceProgress(&submitted,&retired,done);
     if(known)publishDisplayProgress(done,retired,recovery_epoch_);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if(!__atomic_load_n(&gDisplayWatch.armed,__ATOMIC_ACQUIRE))return;
+    const uint32_t generation=__atomic_load_n(&gDisplayWatch.armed,__ATOMIC_ACQUIRE);
+    if(!generation)return;
     if(forceWake) {
-        fireDisplayWatchIfClaimed();
+        fireDisplayWatchIfClaimed(generation);
         return;
     }
     if(!known)return;
-    const uint32_t s1=__atomic_load_n(&gDisplayWatch.seq,__ATOMIC_ACQUIRE);
-    if(s1&1u)return;
     const uint32_t r0Target=__atomic_load_n(&gDisplayWatch.r0Target,__ATOMIC_RELAXED);
     const uint32_t r1Target=__atomic_load_n(&gDisplayWatch.r1Target,__ATOMIC_RELAXED);
     const uint32_t globalTarget=__atomic_load_n(&gDisplayWatch.globalTarget,__ATOMIC_RELAXED);
     const bool useSurface=__atomic_load_n(&gDisplayWatch.useSurface,__ATOMIC_RELAXED)!=0u;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    if(__atomic_load_n(&gDisplayWatch.seq,__ATOMIC_ACQUIRE)!=s1)return;
+    if(__atomic_load_n(&gDisplayWatch.armed,__ATOMIC_ACQUIRE)!=generation)return;
     if(displayWatchReached(r0Target,r1Target,globalTarget,useSurface,done,retired))
-        fireDisplayWatchIfClaimed();
+        fireDisplayWatchIfClaimed(generation);
 }
 bool NativeAdrenoSubmit::hwRingDoneLockFree(uint32_t done[2],uint32_t *recovery_epoch) const
 {
@@ -461,24 +461,24 @@ bool NativeAdrenoSubmit::bothRingsFencesLockFree(uint32_t *r0_sub,uint32_t *r0_h
     *r1_hw=s1?done[1]:0;
     return true;
 }
-void NativeAdrenoSubmit::checkDisplayWatchLockFree()
+bool NativeAdrenoSubmit::checkDisplayWatchLockFree()
 {
-    if(!__atomic_load_n(&gDisplayWatch.armed,__ATOMIC_ACQUIRE))return;
-    if(!__atomic_load_n(&gDisplayWatch.cb,__ATOMIC_ACQUIRE))return;
+    const uint32_t generation=__atomic_load_n(&gDisplayWatch.armed,__ATOMIC_ACQUIRE);
+    if(!generation || !__atomic_load_n(&gDisplayWatch.cb,__ATOMIC_ACQUIRE))return false;
     uint32_t done[2]={0,0};
-    if(!hwRingDoneLockFree(done,nullptr))return;
-    const uint32_t s1=__atomic_load_n(&gDisplayWatch.seq,__ATOMIC_ACQUIRE);
-    if(s1&1u)return;
+    if(!hwRingDoneLockFree(done,nullptr))return false;
     const uint32_t r0Target=__atomic_load_n(&gDisplayWatch.r0Target,__ATOMIC_RELAXED);
     const uint32_t r1Target=__atomic_load_n(&gDisplayWatch.r1Target,__ATOMIC_RELAXED);
     const uint32_t globalTarget=__atomic_load_n(&gDisplayWatch.globalTarget,__ATOMIC_RELAXED);
     const bool useSurface=__atomic_load_n(&gDisplayWatch.useSurface,__ATOMIC_RELAXED)!=0u;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    if(__atomic_load_n(&gDisplayWatch.seq,__ATOMIC_ACQUIRE)!=s1)return;
+    if(__atomic_load_n(&gDisplayWatch.armed,__ATOMIC_ACQUIRE)!=generation)return false;
     bool reached=false;
     if(useSurface)reached=displayWatchReached(r0Target,r1Target,globalTarget,true,done,0);
     else if(__atomic_load_n(&ring_count_,__ATOMIC_ACQUIRE)==1u)reached=int32_t(done[0]-globalTarget)>=0;
-    if(reached)fireDisplayWatchIfClaimed();
+    else return false;
+    if(reached)fireDisplayWatchIfClaimed(generation);
+    return !reached && __atomic_load_n(&gDisplayWatch.armed,__ATOMIC_ACQUIRE)==generation;
 }
 IOReturn NativeAdrenoSubmit::poison()
 {

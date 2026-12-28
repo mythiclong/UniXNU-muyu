@@ -278,7 +278,8 @@ public:
     bool scanoutFenceProgress(uint32_t fence,uint32_t index,bool &complete);
     /* Lock-free hardware ring fence progress reader & display-watch trigger (safe from hard IRQ and before g.lock). */
     bool hwRingDoneLockFree(uint32_t done[2],uint32_t *recovery_epoch=nullptr) const;
-    void checkDisplayWatchLockFree();
+    void armDisplayWatch(uint32_t r0Target,uint32_t r1Target,uint32_t globalTarget,bool useSurface);
+    bool checkDisplayWatchLockFree();
     /* OPT-E1: global progress plus per-ring highest pending producer fence for a scanout surface
      * identified by physical pages (first_pa, mid_pa, last_pa). Falls back conservatively on any
      * job with !writes_complete or zero first_pa. */

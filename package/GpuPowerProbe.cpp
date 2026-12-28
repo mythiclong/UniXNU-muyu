@@ -96,6 +96,7 @@ extern "C" unsigned NativeAdrenoGpuContextInputBits() __attribute__((weak));
 extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *, NativeAdrenoSubmit *, NativeAdrenoRing *, const NativeAdrenoRingClock *,
     const NativeAdrenoTimer *, const NativeAdrenoAbiDeviceInfo *, uint32_t, uint32_t) __attribute__((weak));
 extern "C" uint32_t native_adreno_publish_stats(uint32_t *) __attribute__((weak));
+extern "C" void native_adreno_gpu_interrupt(uint32_t status) __attribute__((weak));
 // The staged AGXAccelerator (drivers/NativeAdreno/NativeAdrenoAccelerator.cpp): its static initializer runs only after the
 // original IOGPUFamily kext has loaded, because the parent metaclass does not exist before that.
 extern "C" void native_adreno_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp") __attribute__((weak));
@@ -665,6 +666,9 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 extern volatile uint64_t armcpu_spi_unhandled __attribute__((weak));
 }
 volatile uint32_t gIrqCount, gIrqLast, gIrqSeen;
+bool gGpuIrqPublished = false;
+uint64_t gIrqWindowStart, gIrqWindowTicks;
+uint32_t gIrqWindowCount;
 void gpuIrq(void *) {
     // a6xx_irq: read RBBM_INT_0_STATUS and clear it through RBBM_INT_CLEAR_CMD before anything else, so the level line drops
     // before the EOI. A storm (no source cleared) masks the GPU interrupts instead of hanging the boot CPU.
@@ -673,7 +677,17 @@ void gpuIrq(void *) {
     gIrqLast = status;
     gIrqSeen = gIrqSeen | status;
     gIrqCount = gIrqCount + 1;
-    if (gIrqCount > 100000) gpuWr(A740_RBBM_INT_0_MASK, 0);
+    const uint64_t now = mach_absolute_time();
+    if (now - gIrqWindowStart >= gIrqWindowTicks) {
+        gIrqWindowStart = now;
+        gIrqWindowCount = 0;
+    }
+    if (++gIrqWindowCount > 100000) {
+        gpuWr(A740_RBBM_INT_0_MASK, 0);
+        return;
+    }
+    if (status && __atomic_load_n(&gGpuIrqPublished, __ATOMIC_ACQUIRE) && native_adreno_gpu_interrupt)
+        native_adreno_gpu_interrupt(status);
 }
 bool cpFence(const uint32_t *words, size_t count) {
     uint32_t fence = 0, seen = 0;
@@ -708,6 +722,8 @@ void irqAndTimer() {
     // set, so a working line fires as soon as it is enabled; one more fence (CP_NOP) must fire it again.
     uint32_t readback = 0;
     uint64_t router = ~0ull;
+    nanoseconds_to_absolutetime(1000000000ull, &gIrqWindowTicks);
+    gIrqWindowStart = mach_absolute_time();
     q[0] = armcpu_spi_attach ? uint32_t(armcpu_spi_attach(332, false, gpuIrq, nullptr, &readback, &router)) : 0xdead;
     q[1] = readback;
     IOSleep(20);
@@ -1241,6 +1257,7 @@ void publishAndWrapperTest(bool rounds) {
         gDeviceInfo.va_size = (1ull << ias) - GpuClientVaStart;
     }
     const IOReturn published = native_adreno_publish(vm, &gSubmit, &gRing, &clock, timer ? nullptr : &gTimer, &gDeviceInfo, ias, 40);
+    if (published == kIOReturnSuccess) __atomic_store_n(&gGpuIrqPublished, true, __ATOMIC_RELEASE);
     IOService *svc = published ? nullptr : native_adreno_published_service();
     int ok = 0, n = 0, errAt = -1, v1 = -1, v2 = -1;
     IOReturn err = 0;
@@ -1844,13 +1861,15 @@ void gpuDcvsThread(void *, wait_result_t) {
         const uint64_t dispHint = __atomic_load_n(&gDcvsDisplayWaitHint, __ATOMIC_ACQUIRE);
         const uint64_t dispWait = dispHint > dispWaitRaw ? dispHint : dispWaitRaw;
         uint64_t dispAgeNs = UINT64_MAX;
-        if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
+        if (dispWait) absolutetime_to_nanoseconds(t > dispWait ? t - dispWait : 0, &dispAgeNs);
         const uint64_t clientHint = __atomic_load_n(&gDcvsClientSubmitHint, __ATOMIC_ACQUIRE);
         uint64_t clientAgeNs = UINT64_MAX;
         if (clientHint && t >= clientHint) absolutetime_to_nanoseconds(t - clientHint, &clientAgeNs);
         const bool clientRecent = clientAgeNs <= 80000000ull;
         const bool lightActive = sumBusy * 100 >= sumNs * 3 || clientRecent;
-        const bool displayBound = (lightActive || active) && dispAgeNs <= 180000000ull;
+        const bool producerPending = dispAgeNs <= 32000000ull &&
+            __atomic_load_n(&gGpuIrqPublished, __ATOMIC_ACQUIRE) && gSubmit.checkDisplayWatchLockFree();
+        const bool displayBound = producerPending || ((lightActive || active) && dispAgeNs <= 180000000ull);
         const unsigned activeFloor = activeFloorCfg;
         unsigned want = cur, reason = 0;
         bool rested = false;
@@ -1872,10 +1891,10 @@ void gpuDcvsThread(void *, wait_result_t) {
             absolutetime_to_nanoseconds(t - idleSince, &quiet);
             if (quiet >= idleNs) {want = floor; reason = 4; rested = true;}
         }
-        if (active || lightActive) idleSince = t;
+        if (active || lightActive || producerPending) idleSince = t;
         if (rested && !idle) native_gpu_dcvs_windows[6] = native_gpu_dcvs_windows[6] + 1;
         if (rested) idle = true;
-        if ((active || clientRecent) && idle) {
+        if ((active || clientRecent || producerPending) && idle) {
             idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
         }
         const uint32_t nowTouches = hidActivity();
@@ -2133,6 +2152,10 @@ void gpuOn() {
     size_t count = 0;
     g[0] = AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error);
     g[1] = error;
+    if (!g[0] && !error) {
+        native_gpu_perf_vote[0] = vote[1];
+        native_gpu_perf_vote[1] = vote[2];
+    }
     native_gpu_power_stage = 0x82;
     if (!g[0]) {
         // hw_init: a6xx_gmu_set_oob(GMU_OOB_GPU_SET), non-legacy bits: request 30, ack 31, 10 ms at 100 us.

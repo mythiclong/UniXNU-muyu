@@ -63,7 +63,8 @@ def main():
         ],
         'ShengGmuVotesSource.h': [
             r'#define SHENG_GMU_VOTES_CHIP_ID 0x43030b00u',
-            r'#define SHENG_GPU_OPPS 10u',
+            r'#define SHENG_GPU_OPPS 12u',
+            r'\{950000000,400,16500000,1,\d+\},\s*\{1000000000,416,16500000,1,\d+\},\s*\{1100000000,432,16500000,1,\d+\},',
             r'#define SHENG_GMU_OPPS 3u',
             r'#define SHENG_GPU_BANDWIDTHS 7u',
         ],

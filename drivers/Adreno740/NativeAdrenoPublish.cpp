@@ -2411,6 +2411,11 @@ extern "C" bool native_adreno_surface_fence(uint64_t first_pa,uint64_t mid_pa,ui
     IOLockUnlock(g.lock);
     return known;
 }
+extern "C" void native_adreno_arm_display_watch(uint32_t r0Target,uint32_t r1Target,uint32_t globalTarget,bool useSurface)
+{
+    if(__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) && g.submit)
+        g.submit->armDisplayWatch(r0Target,r1Target,globalTarget,useSurface);
+}
 extern "C" bool native_adreno_ring_done_lockfree(uint32_t ring_done[2],uint32_t *recovery_epoch)
 {
     if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit || !ring_done)return false;

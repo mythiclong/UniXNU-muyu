@@ -25,7 +25,8 @@ extern "C" boolean_t PE_parse_boot_argn(const char *name,void *out,int len)
     }
     return 0;
 }
-IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
+size_t NativeAdrenoCpuPageBytes() {return 4096;}
+IOReturn NativeAdrenoQueryCpuPages(NativeAdrenoCpuState *out)
 {CHECK(out);*out={};return kIOReturnSuccess;}
 IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
 {
@@ -129,7 +130,7 @@ static int exposed(Path &p,bool write_combined=false)
 void NativeAdrenoNotePhase(unsigned,size_t) {}
 extern "C" {extern volatile uint32_t native_adreno_submit_ibs[4],native_adreno_diag,native_adreno_ib_log[4][4+28],native_adreno_ib_log_count;
     extern volatile uint64_t native_adreno_submit_us[8];}
-int main()
+static void testSubmissions()
 {
     /* A full ring leaves a requested table pending while hardware still uses the old one. Closing the old VM must leave it. */
     {
@@ -697,6 +698,11 @@ int main()
         CHECK(p.submit.detach()==kIOReturnSuccess);
         std::puts("PASS the submission log without and with diag=1, and the timed phases");
     }
+}
+int main(int argc,char **argv)
+{
+    const bool watchOnly=argc==2 && !std::strcmp(argv[1],"--display-watch");
+    if(!watchOnly)testSubmissions();
     /* P0-4 regression tests: gpu-preempt-aging-us default/override/clamp, restore_wptr_ & keepalive barrier,
      * and bounded idle-stuck CP_CONTEXT_SWITCH_YIELD recovery (Subcase A bare yield, Subcase B deferred WPTR flush,
      * busy-GPU guard, and 2-nudge cap falling through to deadReason()==2 at 1 s). */
@@ -718,6 +724,7 @@ int main()
             CHECK(p.submit.setTableSwitching(2,write,nullptr)==0);
             p.ring.tableInstalled(0xaaaa000);low.tableInstalled(0xbbbb000);
         };
+        auto checkPreemption=[&]() {
         /* 1. gpu-preempt-aging-us default (20 ms) and clamping [1 ms, 1000 ms]. */
         {
             test_boot_aging_set=false;
@@ -859,6 +866,8 @@ int main()
             clock_us=100+1000001;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+2 && p.submit.deadReason()==2);
         }
         std::puts("PASS P0-4 gpu-preempt-aging-us tunable, restore_wptr_/keepalive barrier, and idle-stuck yield recovery");
+        };
+        if(!watchOnly)checkPreemption();
         /* M4.8 Component C: lock-free display fence-watch hooks (per-surface ring wake, global wake,
          * one-shot delivery, disarm, Dekker already-done wake, and recovery force-wake). */
         {
@@ -866,6 +875,27 @@ int main()
         auto wakeCb=[](void *ctx) { ++static_cast<WakeSpy *>(ctx)->calls; };
         WakeSpy spy;
         native_adreno_register_display_wake(wakeCb,&spy);
+        {
+            Path single;CHECK(exposed(single)==kIOReturnSuccess);
+            NativeAdrenoSubmitBuffer buffer{single.handle,0x800000,4096};
+            uint32_t fence=0;
+            CHECK(!single.submit.submit(&buffer,1,0,&fence));
+            NativeAdrenoSurfaceFenceInfo snapshot{};
+            CHECK(single.submit.surfaceFenceProgress(0,0,0,&snapshot));
+            CHECK(snapshot.global_retired!=fence);
+            fencemem[1]=fence;
+            CHECK(!single.submit.checkDisplayWatchLockFree() && !spy.calls);
+            single.submit.armDisplayWatch(0,0,fence,false);
+            CHECK(spy.calls==1 && !single.submit.checkDisplayWatchLockFree());
+            uint32_t next=0;
+            CHECK(!single.submit.submit(&buffer,1,0,&next));
+            single.submit.armDisplayWatch(next,0,0,true);
+            CHECK(single.submit.checkDisplayWatchLockFree() && spy.calls==1);
+            fencemem[1]=next;
+            CHECK(!single.submit.checkDisplayWatchLockFree() && spy.calls==2);
+            CHECK(!single.submit.checkDisplayWatchLockFree() && spy.calls==2);
+            spy.calls=0;
+        }
         /* 1. Dual-ring per-surface watch fires when ring 0 reaches target even while ring 1 is still pending. */
         {
             Path p;NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
@@ -877,7 +907,7 @@ int main()
             NativeAdrenoSurfaceFenceInfo sfi={};
             CHECK(p.submit.surfaceFenceProgress(0,0,0,&sfi));
             /* Arm per-surface watch for ring 0 target hf (ring 1 target 0). */
-            native_adreno_arm_display_watch(hf,0,hf,true);
+            p.submit.armDisplayWatch(hf,0,hf,true);
             CHECK(spy.calls==0);
             CHECK(p.submit.retireCompleted()==0 && spy.calls==0);
             /* Ring 0 completes hf while ring 1 job lf is STILL unfinished -> surface watch wakes once! */
@@ -886,30 +916,37 @@ int main()
             /* One-shot: subsequent retireCompleted does not fire again. */
             CHECK(p.submit.retireCompleted()==0 && spy.calls==1);
             /* Global watch for hf still waits until ring 1 lf finishes too! */
-            native_adreno_arm_display_watch(0,0,hf,false);
+            p.submit.armDisplayWatch(0,0,hf,false);
             CHECK(spy.calls==1);
             CHECK(p.submit.retireCompleted()==0 && spy.calls==1);
             lowfence[0]=low.writePointer();lowfence[1]=lf;
             CHECK(p.submit.retireCompleted()==0 && spy.calls==2);
             /* Dekker already-reached check: arming after fence already retired fires immediately once. */
-            native_adreno_arm_display_watch(hf,0,hf,true);
+            p.submit.armDisplayWatch(hf,0,hf,true);
             CHECK(spy.calls==3);
             /* Disarm prevents firing when fence subsequently completes. */
             uint32_t hf2=0;
             p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&hf2,&ringclock)==0);
-            native_adreno_arm_display_watch(hf2,0,hf2,true);
+            p.submit.armDisplayWatch(hf2,0,hf2,true);
             native_adreno_disarm_display_watch();
             fencemem[0]=p.ring.writePointer();fencemem[1]=hf2;
-            CHECK(p.submit.retireCompleted()==0 && spy.calls==3);
+            p.submit.checkDisplayWatchLockFree();
+            CHECK(spy.calls==3);
+            p.submit.armDisplayWatch(hf2,lf+1,hf2,true);
+            CHECK(spy.calls==3);
+            p.submit.armDisplayWatch(hf2,0,hf2,true);
+            CHECK(spy.calls==4);
+            p.submit.checkDisplayWatchLockFree();
+            CHECK(p.submit.retireCompleted()==0 && spy.calls==4);
             /* Recovery force-wakes an armed watch even if target not reached. */
             uint32_t hf3=0;
             p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&hf3,&ringclock)==0);
-            native_adreno_arm_display_watch(hf3,0,hf3,true);
-            CHECK(spy.calls==3);
+            p.submit.armDisplayWatch(hf3,0,hf3,true);
+            CHECK(spy.calls==4);
             auto restartHook=[](void *,NativeAdrenoRing *r,uint32_t done)->IOReturn { return r->restart(done); };
             NativeAdrenoRecovery recOut={};
             CHECK(p.submit.recover(restartHook,nullptr,&ringclock,&recOut,0)==0);
-            CHECK(spy.calls==4);
+            CHECK(spy.calls==5);
 
         /* M4.9 R2-1: softwareFenceStatus() MUST clamp against ALL job.active entries (NEVER raw HW fence)
          * and expose per-ring retired fences for dual-ring inversion. */
@@ -944,16 +981,16 @@ int main()
             CHECK(p.submit.recoveryEpoch() == recBefore);
             std::puts("PASS M4.9 R2-1 softwareFenceStatus (active-job clamp + dual-ring inversion)");
         }
-        }
         native_adreno_register_display_wake(nullptr,nullptr);
         /* Unregistered callback never fires. */
-        native_adreno_arm_display_watch(1,0,1,true);
-        CHECK(spy.calls==4);
+        p.submit.armDisplayWatch(1,0,1,true);
+        CHECK(spy.calls==5);
         native_adreno_disarm_display_watch();
+        }
         std::puts("PASS M4.8 Component C display fence-watch hooks");
         }
     }
-    std::printf("PASS: 1 execbuf submission with exact IB packet and fence, 8 pre-reference refusals, 1 duplicate-buffer reference case and 1 poisoned-commit retention case over software SMMU/CP peers; 2 write-combine audit cases (trusted, dirty and failed); 1 hangcheck and 1 recovery with replay, 1 usable VM after recovery and 1 failed restart\n");
+    if(!watchOnly)std::printf("PASS: 1 execbuf submission with exact IB packet and fence, 8 pre-reference refusals, 1 duplicate-buffer reference case and 1 poisoned-commit retention case over software SMMU/CP peers; 2 write-combine audit cases (trusted, dirty and failed); 1 hangcheck and 1 recovery with replay, 1 usable VM after recovery and 1 failed restart\n");
 }
 /* Physical-page maintenance (imported BOs): record it; no host page is touched. */
 /* Host double: the page attribute change of user BOs has no host equivalent (no host page is touched). */
@@ -964,4 +1001,15 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
 {
     if(!physical || !bytes || ((physical|bytes)&4095) || op>NativeAdrenoInvalidate)std::abort();
     ++fixture.physical_calls;fixture.physical_bytes+=bytes;return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,
+    size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
+{
+    for(size_t index=0;index<count;++index) {
+        const auto &span=spans[index];
+        const size_t begin=offset>span.offset?offset:span.offset;
+        const size_t end=offset+bytes<span.offset+span.bytes?offset+bytes:span.offset+span.bytes;
+        if(begin<end)CHECK(!NativeAdrenoMaintainPhysicalPages(span.physical+(begin-span.offset),end-begin,op));
+    }
+    return kIOReturnSuccess;
 }

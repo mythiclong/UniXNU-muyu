@@ -10,7 +10,9 @@ import tempfile
 source = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / 'NativeLegacyDisplay.cpp'
 text = source.read_text()
 methods = []
-for start, end, keep in [('    bool gpuWrote(', '    static void fenceFired(', ''),
+for start, end, keep in [('    void disarmFenceWatch()', '    IOTimerEventSource *fenceTimer=', ''),
+                         ('    bool gpuWrote(', '    static void fenceFired(', ''),
+                         ('    void fenceTick(', '    void flipStagedNow()', ''),
                          ('    bool cancelSwapsAfterTimeout()', '\n    }\n#endif', '\n    }')]:
     at = text.index(start)
     methods.append(text[at:text.index(end, at)].replace(' override', '') + keep)
@@ -68,6 +70,8 @@ static bool (*queryDetail)(uint32_t *, uint32_t *, uint32_t *) = detail;
 static bool (*queryLegacy)(uint32_t *, uint32_t *) = legacy;
 static bool (*queryLockfree)(uint32_t[2], uint32_t *) = nullptr;
 static void (*armWatch)(uint32_t, uint32_t, uint32_t, bool) = nullptr;
+static unsigned arms, disarms, hints;
+static void (*disarmWatch)() = [] { ++disarms; };
 static void (*noteDisplayWait)(void) = nullptr;
 
 #define native_adreno_surface_fence (*querySurf)
@@ -76,6 +80,7 @@ static void (*noteDisplayWait)(void) = nullptr;
 #define native_adreno_fences (*queryLegacy)
 #define native_adreno_ring_done_lockfree (*queryLockfree)
 #define native_adreno_arm_display_watch (*armWatch)
+#define native_adreno_disarm_display_watch (*disarmWatch)
 #define sheng_gpu_note_display_wait (*noteDisplayWait)
 
 enum { GpuTraceDisplayFence = 22 };
@@ -113,7 +118,11 @@ struct Display {
     Timer *fenceTimer = &timer, *latchTimer = &timer;
     void *fenceWakeSource = nullptr;
     unsigned waits = 0, passed = 0;
-    void disarmFenceWatch() { fenceWatchArmed = false; }
+    bool fenceWatchExpired = false, stagedReady = false;
+    const OriginalLegacySwapRequest *stagedRequest = nullptr;
+    DirectSlot slot{};
+    void advanceStagedFence() { stagedReady = gpuWrote(stagedRequest, &slot); }
+    void kickSwapQueue() { assert(false); }
     void clearStaged() {}
     uint64_t traceId(const OriginalLegacySwapRequest *) { return 1; }
     void stat(unsigned) {}
@@ -146,6 +155,46 @@ int main() {
     qR0Hw = 10; qR1Hw = 20; // both rings done -> ready!
     assert(d.gpuWrote(&b) && d.traceGpuComplete);
     queryBoth = nullptr;
+
+    static NativeAdrenoSurfaceFenceInfo surface{};
+    surface.global_submitted = 44; surface.global_retired = 40;
+    surface.surf_target[0] = 41; surface.surf_target[1] = 42;
+    surface.ring_done[0] = 40; surface.ring_done[1] = 39;
+    querySurf = [](uint64_t, uint64_t, uint64_t, NativeAdrenoSurfaceFenceInfo *info) {
+        *info = surface; return true;
+    };
+    armWatch = [](uint32_t first, uint32_t second, uint32_t global, bool precise) {
+        assert(first == 41 && second == 42 && global == 44 && precise);
+        ++arms;
+    };
+    noteDisplayWait = [] { assert(arms > hints); ++hints; };
+    Display pipeline;
+    pipeline.gopSurfaceFence = pipeline.gopFenceIrq = true;
+    pipeline.fenceWakeSource = &pipeline;
+    pipeline.stagedRequest = &a;
+    pipeline.advanceStagedFence();
+    assert(pipeline.timer.delay == 12000 && arms == 1 && hints == 1);
+    surface.global_submitted = 90; surface.ring_done[0] = 41;
+    clockNow += 12000000;
+    pipeline.fenceTick(false);
+    assert(!pipeline.stagedReady && arms == 1 && !disarms && pipeline.waits == 1);
+    assert(native_legacy_e1_stats[13] == 1 && native_legacy_e1_stats[14] == 1);
+    surface.ring_done[1] = 42;
+    clockNow += 4550000;
+    pipeline.fenceTick(true);
+    assert(pipeline.stagedReady && pipeline.lastFenceWaitUs == 16550 && !pipeline.timer.delay);
+    assert(native_legacy_e1_stats[12] == 1 && pipeline.passed == 1);
+    pipeline.stagedReady = false; pipeline.stagedRequest = &b;
+    surface.global_submitted = 44; surface.ring_done[0] = 40;
+    pipeline.advanceStagedFence();
+    surface.ring_done[0] = 41;
+    clockNow += 12000000;
+    pipeline.fenceTick(false);
+    assert(pipeline.stagedReady && !pipeline.timer.delay && disarms == 1);
+    assert(native_legacy_e1_stats[15] == 1 && native_legacy_e1_stats[13] == 2);
+    pipeline.fenceTick(true);
+    assert(native_legacy_e1_stats[12] == 1 && pipeline.passed == 2);
+    querySurf = nullptr; noteDisplayWait = nullptr;
 
     // Cancellation clears both fence targets and resets pending state.
     query(true, 150, 149); assert(!d.gpuWrote(&b) && d.fenceTarget == 150);

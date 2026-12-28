@@ -162,7 +162,7 @@ static uint64_t gPhase1E1Written = 0;
 /* [0] mode, [1] total queried, [2] matched_r0, [3] matched_r1, [4] zero_writer, [5] fallback,
  * [6] contended_swaps (global>surf), [7] contended_total_us, [8] contended_max_us,
  * [9] flipped_before_global (mode=1), [10] surf_wait_total_us, [11] global_wait_total_us,
- * [12] irq_wakes, [13] timer_fallback_wakes, [14..15] reserved. */
+ * [12] irq_wakes, [13] timer_fallback_wakes, [14] timeout_pending, [15] timeout_ready. */
 extern "C" { volatile uint64_t native_legacy_e1_stats[16]; }
 /* M4.8 Component B (NativeScanReturn.h): [0] checks, [1] pages handed back to Core Animation, [2] overlaps (hard gate: 0). */
 extern "C" { volatile uint32_t native_legacy_scan_return[3]; }
@@ -709,7 +709,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool hasBackendLayout=false;
     bool backendActive=false;
     bool gopSurfaceFence=false,gopDirectPipeline=false,gopFenceIrq=false,gopTimedPresent=false,timedKickDeferred=false;
-    bool e1HaveSurf=false,fenceWatchArmed=false;
+    bool e1HaveSurf=false,fenceWatchArmed=false,fenceWatchExpired=false;
     uint32_t e1SurfTarget[2]={0,0},e1SurfEpoch=0;
     uint64_t e1StartUs=0,e1SurfReadyUs=0,e1GlobalReadyUs=0;
     uint16_t e1Flags=0;
@@ -725,6 +725,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         stagedE1={};
     }
     void disarmFenceWatch() {
+        fenceWatchExpired=false;
         if(fenceWatchArmed) {
             fenceWatchArmed=false;
             if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();
@@ -1644,7 +1645,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(sfi.recovery_epoch!=e1SurfEpoch) {
                 e1Flags|=(1u<<4); /* recovery epoch changed -> conservative global fallback */
                 surfDone=globalDone;
-            } else if(e1Flags&1u) {
+            } else if(e1Flags&((1u<<0)|(1u<<4))) {
                 surfDone=globalDone;
             } else {
                 const bool r0=(e1SurfTarget[0]==0) || (int32_t(sfi.ring_done[0]-e1SurfTarget[0])>=0);
@@ -1656,6 +1657,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(globalDone && !e1GlobalReadyUs)e1GlobalReadyUs=now;
         }
         const bool ready=(gopSurfaceFence && e1HaveSurf)?surfDone:globalDone;
+        if(fenceWatchExpired) {
+            fenceWatchExpired=false;
+            if(known) {
+                const unsigned counter=ready?15:14;
+                native_legacy_e1_stats[counter]=native_legacy_e1_stats[counter]+1;
+            }
+        }
         if(ready) {
             disarmFenceWatch();
             if(fenceTimer)fenceTimer->cancelTimeout();
@@ -1705,7 +1713,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
             fenceFor=nullptr;return true;
         }
-        if(!fenceSince) {fenceSince=mach_absolute_time();__atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELAXED);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);if(&sheng_gpu_note_display_wait)sheng_gpu_note_display_wait();}
+        const bool firstWait=!fenceSince;
+        if(firstWait) {
+            fenceSince=mach_absolute_time();
+            native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);
+        }
         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);
         if(ns>=250000000ull && !fenceSlow) {
             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),2,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
@@ -1715,12 +1727,21 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),known?3:4,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
         const bool useIrq=gopFenceIrq && known && fenceCaptured && fenceWakeSource && &native_adreno_arm_display_watch;
         if(useIrq) {
-            const bool useSurf=gopSurfaceFence && e1HaveSurf && !(e1Flags&((1u<<0)|(1u<<4)));
-            fenceWatchArmed=true;
-            native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf);
+            if((e1Flags&(1u<<4)) && fenceWatchArmed)disarmFenceWatch();
+            if(!fenceWatchArmed) {
+                const bool useSurf=gopSurfaceFence && e1HaveSurf && !(e1Flags&((1u<<0)|(1u<<4)));
+                fenceWatchArmed=true;
+                native_adreno_arm_display_watch(bothRings?fenceTarget:e1SurfTarget[0],
+                    bothRings?fenceTarget1:e1SurfTarget[1],fenceTarget,bothRings || useSurf);
+            }
             fenceTimer->setTimeoutUS(12000);
         } else {
+            disarmFenceWatch();
             fenceTimer->setTimeoutUS(200);
+        }
+        if(firstWait) {
+            __atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELEASE);
+            if(&sheng_gpu_note_display_wait)sheng_gpu_note_display_wait();
         }
         return false;
     }
@@ -1728,12 +1749,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void fenceTick(bool fromIrq=false) {
         if(!fenceFor && !stagedRequest && !transferred)return;
         if(fromIrq) {
+            if(!fenceWatchArmed)return;
             if(fenceTimer)fenceTimer->cancelTimeout();
             fenceWatchArmed=false;
+            fenceWatchExpired=false;
             if(fenceFor)native_legacy_e1_stats[12]=native_legacy_e1_stats[12]+1;
         } else if(fenceWatchArmed) {
-            fenceWatchArmed=false;
-            if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();
+            fenceWatchExpired=true;
             if(fenceFor)native_legacy_e1_stats[13]=native_legacy_e1_stats[13]+1;
         }
         if(stagedRequest && !stagedReady) {

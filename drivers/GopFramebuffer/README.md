@@ -8,7 +8,9 @@ Swaps carry one full-screen surface: 8-bit BGRA, plain or in the one-plane compr
 
 Direct display keeps the first successful GPU fence snapshot for each swap. Busy or unavailable queries retry after 200 microseconds. Reaching 250 milliseconds records a slow wait; the current frame stays on screen until the target completes or the display family cancels the swap. Cancellation clears the pending fence timer and snapshot.
 
-Run the fence-wait regression check with `python3 Test/check-fence-wait.py`. It compiles the display's fence-wait and cancellation methods against a simulated GPU with AddressSanitizer and UndefinedBehaviorSanitizer.
+With IRQ watches enabled the 12 ms watchdog rechecks the same target without dropping a pending watch. `fence_wait` counts starts, while `watch_wake` and `watch_timeout` count callbacks. A 16 ms producer can produce both a timeout and a wake. In `kern.unixnu_display`, `timeout_pending` and `timeout_ready` classify known results at the watchdog recheck; unknown queries contribute to neither. A ready result alone does not distinguish a lost IRQ from a delayed work loop. `surface_fallback` counts snapshots requiring the conservative global fence.
+
+Run the fence-wait regression check with `python3 Test/check-fence-wait.py`. It compiles the display's fence-wait, callback and cancellation methods against a simulated GPU with AddressSanitizer and UndefinedBehaviorSanitizer.
 
 On macOS the first accepted swap hands the panel over: the kernel's progress meter is stopped, then its console is paused. The meter is the bar the kernel draws low on the screen from the moment it takes the display; left running, its timer keeps drawing into the boot framebuffer for about 24 minutes, and a blank frame in that time (the display asleep) shows the pieces drawn after it. `sysctl kern.progressmeterenable` reads 0 once the compositor has the panel. Run the check with `python3 Test/check-console-handoff.py`.
 

@@ -232,7 +232,7 @@ while i<len(args):
     elif value=='-Xclang' and args[i+1].startswith('-W'):i+=1
     elif not value.startswith('-W'):cmd.append(value)
     i+=1
-cmd+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unnecessary-virtual-specifier','-Wno-c99-designator','-Wno-reorder-init-list',
+cmd+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter', '-Wno-unknown-warning-option','-Wno-unnecessary-virtual-specifier','-Wno-c99-designator','-Wno-reorder-init-list',
       '-Wno-deprecated-enum-enum-conversion','-I',str(ROOT/'.cache/xnu-work/osfmk')]
 (ROOT/'kits/uke-ci').mkdir(parents=True,exist_ok=True)
 cmd+=['-I',str(ROOT/'kits/uke-ci')]
