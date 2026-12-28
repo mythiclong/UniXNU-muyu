@@ -98,7 +98,7 @@ src, dst = sys.argv[1], sys.argv[2]
 s = open(src).read()
 old = '\t\t\tar->mac_addr[4] += ar->pdev_idx;\n\t\t}\n'
 assert s.count(old) == 1, "mac.c address mark"
-s = s.replace(old, old + '\t\tif (!is_valid_ether_addr(ar->mac_addr) ||\n\t\t    (!ar->mac_addr[0] && ar->mac_addr[1] == 0x03 && ar->mac_addr[2] == 0x7f)) {\n\t\t\tnw_board_mac(ar->mac_addr);\n\t\t\tar->mac_addr[4] += ar->pdev_idx;\n\t\t}\n', 1)
+s = s.replace(old, old + '\t\t{\n\t\t\tnw_board_mac(ar->mac_addr);\n\t\t\tif (i == 0)\n\t\t\t\tether_addr_copy(ab->mac_addr, ar->mac_addr);\n\t\t\tar->mac_addr[4] += ar->pdev_idx;\n\t\t}\n', 1)
 s = s.replace('#include "mac.h"\n', '#include "mac.h"\nvoid nw_board_mac(u8 *a);\n', 1)
 # A station without links has no scan link to speak of: the copy scans on the interface's own link (0) so the scan vdev is made the way the
 # interface's ordinary vdev is.

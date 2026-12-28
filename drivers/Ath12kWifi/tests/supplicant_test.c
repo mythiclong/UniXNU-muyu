@@ -226,9 +226,10 @@ static void *kernel(void *unused)
     case NW_CONTROL_INFO:
       generation++;
       if (scan_mode) {
-        /* airportd's scan of two channels, as the kernel hands it over (nw_mainline.c). */
-        u8 frequencies[8]; WPA_PUT_LE32(frequencies, 2437); WPA_PUT_LE32(frequencies + 4, 5180);
+        u8 frequencies[42 * 4];
+        for (unsigned index = 0; index < 42; ++index) WPA_PUT_LE32(frequencies + index * 4, 5180 + index * 20);
         event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_SCAN_REQUEST);
+        assert(!nw_control_put(&b, NW_CONTROL_ATTR_SSID, ssid, sizeof(ssid) - 1));
         assert(!nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, frequencies, sizeof(frequencies)));
         send_packet(&b); break;
       }
@@ -245,7 +246,10 @@ static void *kernel(void *unused)
       {
         size_t bytes; const u8 *frequencies = nw_control_get(&request, NW_CONTROL_ATTR_SCAN_FREQUENCIES, &bytes);
         if (scan_mode) {
-          assert(frequencies && bytes == 8 && WPA_GET_LE32(frequencies) == 2437 && WPA_GET_LE32(frequencies + 4) == 5180);
+          assert(frequencies && bytes == 42 * 4);
+          for (unsigned index = 0; index < 42; ++index) assert(WPA_GET_LE32(frequencies + index * 4) == 5180 + index * 20);
+          const u8 *names = nw_control_get(&request, NW_CONTROL_ATTR_SCAN_SSIDS, &bytes);
+          assert(names && bytes == 33 && names[0] == sizeof(ssid) - 1 && !memcmp(names + 1, ssid, sizeof(ssid) - 1));
           __atomic_add_fetch(&scan_frequencies_seen, 1, __ATOMIC_RELEASE);
         } else assert(open_network ? bytes == 0 : (frequencies && bytes == 4 && WPA_GET_LE32(frequencies) == 5180));
       }

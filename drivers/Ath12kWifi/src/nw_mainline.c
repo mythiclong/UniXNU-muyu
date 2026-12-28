@@ -232,11 +232,12 @@ static void clear_connection(unsigned state) {
   sta_high_throughput_until_ms = 0;
   sta_bulk_throughput_until_ms = 0;
 }
-static void promote_queued_scan_locked(void) {
+static bool promote_queued_scan_locked(void) {
   if (queued_scan.operation != NW_CONTROL_SCAN_REQUEST || ui.operation ||
-      !radio.enabled || radio.pending || status.state >= NW_STA_AUTH) return;
+      !radio.enabled || radio.pending || status.state >= NW_STA_AUTH) return false;
   ui = queued_scan; memzero_explicit(&queued_scan, sizeof(queued_scan));
   active_scan_unscoped = false; scan_waiting = true; scan_deadline = lx_now_ms() + 12000;
+  return true;
 }
 static void event(unsigned operation, int result, const struct nw_control_view *view) {
   if (stopping) return;
@@ -245,12 +246,18 @@ static void event(unsigned operation, int result, const struct nw_control_view *
   if (operation == NW_CONTROL_SCAN_DONE) {
     if (dev) scan_snapshot(dev);
     lx_shared_spin_lock(&boundary_lock);
+    bool notify = scan_waiting && ui.operation != NW_CONTROL_SCAN_REQUEST;
+    if (!notify) {
+      lx_shared_spin_unlock(&boundary_lock);
+      nw_wifi_stats.scans++;
+      return;
+    }
     scan_waiting = false; active_scan_unscoped = false;
     if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
-    promote_queued_scan_locked();
+    bool promoted = promote_queued_scan_locked();
     sync_p2p_coex_locked();
     lx_shared_spin_unlock(&boundary_lock);
-    nw_wifi_stats.scans++; if (nw_events.scan_done) nw_events.scan_done(); return;
+    nw_wifi_stats.scans++; if (!promoted && nw_events.scan_done) nw_events.scan_done(); return;
   }
   lx_shared_spin_lock(&boundary_lock);
   if (radio.pending || ui.operation == NW_CONTROL_JOIN_REQUEST || ui.operation == NW_CONTROL_DISCONNECT_REQUEST) {
@@ -324,9 +331,9 @@ static void event(unsigned operation, int result, const struct nw_control_view *
     if (!nw_control_get_u32(view, NW_CONTROL_ATTR_REASON, &value) && value == NW_CONTROL_SCAN_REQUEST) {
       scan_waiting = false; active_scan_unscoped = false;
       if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
-      promote_queued_scan_locked();
+      bool promoted = promote_queued_scan_locked();
       sync_p2p_coex_locked();
-      lx_shared_spin_unlock(&boundary_lock); if (nw_events.scan_done) nw_events.scan_done(); return;
+      lx_shared_spin_unlock(&boundary_lock); if (!promoted && nw_events.scan_done) nw_events.scan_done(); return;
     }
     if (result) {
       join_waiting = false;
@@ -385,16 +392,17 @@ int nw_wifi_scan_frequencies(const u8 *ssid, size_t length, const u32 *mhz, size
   lx_shared_spin_lock(&boundary_lock);
   if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
   if (scan_waiting) {
-    /* Never drop a targeted UI scan behind an unassociated all-band scan. */
-    if (count && status.state < NW_STA_AUTH) {
-      if (ui.operation == NW_CONTROL_SCAN_REQUEST && !ui.scan_frequency_count) {
+    if (count && active_scan_unscoped && status.state < NW_STA_AUTH &&
+        (length || count == 1 || (ui.operation == NW_CONTROL_SCAN_REQUEST && !ui.scan_frequency_count))) {
+      if (ui.operation == NW_CONTROL_SCAN_REQUEST) {
         ui.ssid_length = length; memset(ui.ssid, 0, sizeof(ui.ssid)); if (length) memcpy(ui.ssid, ssid, length);
         ui.scan_frequency_count = count; for (size_t i = 0; i < count; i++) ui.scan_frequencies[i] = mhz[i];
         active_scan_unscoped = false; scan_deadline = lx_now_ms() + 12000;
-      } else if (active_scan_unscoped) {
+      } else {
         memzero_explicit(&queued_scan, sizeof(queued_scan)); queued_scan.operation = NW_CONTROL_SCAN_REQUEST;
         queued_scan.ssid_length = length; if (length) memcpy(queued_scan.ssid, ssid, length);
         queued_scan.scan_frequency_count = count; for (size_t i = 0; i < count; i++) queued_scan.scan_frequencies[i] = mhz[i];
+        scan_deadline = lx_now_ms() + 12000;
       }
     }
     lx_shared_spin_unlock(&boundary_lock); return 0;
@@ -404,7 +412,7 @@ int nw_wifi_scan_frequencies(const u8 *ssid, size_t length, const u32 *mhz, size
     ui.ssid_length = length; if (length) memcpy(ui.ssid, ssid, length);
     ui.scan_frequency_count = count; for (size_t i = 0; i < count; i++) ui.scan_frequencies[i] = mhz[i];
     memzero_explicit(&queued_scan, sizeof(queued_scan));
-    scan_waiting = true; active_scan_unscoped = !count; scan_deadline = lx_now_ms() + 12000;
+    scan_waiting = true; active_scan_unscoped = !count || (!length && count > 1); scan_deadline = lx_now_ms() + 12000;
     sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_SCAN);
   } else scan_ack_pending = true;
   lx_shared_spin_unlock(&boundary_lock); return 0;
@@ -690,7 +698,9 @@ void nw_mainline_run(void) {
     scan_waiting = false; scan_ack_pending = true;
     if (ui.operation == NW_CONTROL_SCAN_REQUEST) memzero_explicit(&ui, sizeof(ui));
     if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
-    if (!hw_scanning) { active_scan_unscoped = false; promote_queued_scan_locked(); }
+    active_scan_unscoped = false;
+    if (hw_scanning) memzero_explicit(&queued_scan, sizeof(queued_scan));
+    else if (promote_queued_scan_locked()) scan_ack_pending = false;
   }
   bool scan_ack = scan_ack_pending; scan_ack_pending = false;
   pending = ui; bool power_changing = radio.pending; lx_shared_spin_unlock(&boundary_lock);

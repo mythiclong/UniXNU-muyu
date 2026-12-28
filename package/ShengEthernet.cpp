@@ -133,6 +133,12 @@ namespace {
 // The WiFi radio's address, as WifiProbe.cpp's boardMac makes it: FNV-1a of /chosen/unique-chip-id, locally administered, unicast.
 bool radioAddress(uint8_t m[6]) {
     IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    OSData *mac = chosen ? OSDynamicCast(OSData, chosen->getProperty("mac-address-wifi0")) : nullptr;
+    if (mac && mac->getLength() == 6) {
+        memcpy(m, mac->getBytesNoCopy(), 6);
+        OSSafeReleaseNULL(chosen);
+        return true;
+    }
     OSData *id = chosen ? OSDynamicCast(OSData, chosen->getProperty("unique-chip-id")) : nullptr;
     uint64_t seed = 0;
     if (id && id->getLength() >= sizeof seed) memcpy(&seed, id->getBytesNoCopy(), sizeof seed);

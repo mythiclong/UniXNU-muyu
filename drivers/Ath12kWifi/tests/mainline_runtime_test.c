@@ -14,6 +14,8 @@
 int backtrace(void **, int);
 void backtrace_symbols_fd(void *const *, int, int);
 struct nw_wifi_stats nw_wifi_stats;
+static struct ieee80211_hw *g_hw;
+void nw_wifi_hw_ready(struct ieee80211_hw *hw) { g_hw = hw; }
 static u64 ticks;
 static unsigned allocations, frees, starts, stops, interfaces;
 static unsigned preemption_depth, scan_completions;
@@ -110,10 +112,10 @@ static void data_boundary(struct net_device *dev) {
   assert(reads == 1 && releases == 2); /* A previous connection's payload is never copied or sent. */
   assert(nw_wifi_tx_packet(ethernet, 60, read_packet, release_packet) == -ENOBUFS && releases == 2);
   authorized_fixture();
-  for (unsigned i = 0; i < 256; i++) assert(!nw_wifi_tx_packet(ethernet, 60, read_packet, release_packet));
+  for (unsigned i = 0; i < NW_TX_RING_SLOTS; i++) assert(!nw_wifi_tx_packet(ethernet, 60, read_packet, release_packet));
   assert(nw_wifi_tx_packet(ethernet, 60, read_packet, release_packet) == -ENOBUFS);
   nw_wifi_disconnect(); nw_mainline_poll(); for (unsigned i = 0; i < 8; i++) lx_pump();
-  assert(!nw_mainline_pending() && reads == 1 && releases == 258);
+  assert(!nw_mainline_pending() && reads == 1 && releases == NW_TX_RING_SLOTS + 2);
   struct sk_buff *parent = alloc_skb(1632, GFP_KERNEL), *child = alloc_skb(64, GFP_KERNEL); assert(parent && child);
   skb_reserve(parent, 32); memcpy(skb_put(parent, 1600), ethernet, 1600);
   skb_reserve(child, 32); memcpy(skb_put(child, 32), ethernet, 32);
@@ -149,7 +151,7 @@ static void join_completion_and_signal(void) {
   assert(!nw_control_put_u32(&builder, NW_CONTROL_ATTR_SIGNAL, (u32)-46));
   assert(!nw_control_decode(bytes, builder.length, &view)); event(NW_CONTROL_ASSOC_RESULT, 0, &view);
   assert(status.state == NW_STA_KEYS && status.signal_dbm == -46 && !bss_count);
-  assert(nw_wifi_scan(NULL, 0) == -EBUSY);
+  assert(!nw_wifi_scan(NULL, 0) && scan_waiting && status.state == NW_STA_KEYS);
   authorized_fixture(); assert(join_completions == 2);
   nw_mainline_signal_update(address, -40); assert(signal_updates == 1 && status.signal_dbm == -40);
   nw_mainline_signal_update(address, -41); nw_mainline_signal_update(other, -60);
@@ -239,8 +241,7 @@ static const u8 *sent_scan_attribute(unsigned type, size_t *length) {
 static void scan_frequencies_reach_the_supplicant(void) {
   const u32 two[] = {2437, 5180}; size_t length = 0;
   unsigned before = scan_requests_sent;
-  /* The join cases end with a disconnect request that has no attempt to tear down here; it would hold the UI slot. */
-  assert(ui.operation == NW_CONTROL_DISCONNECT_REQUEST && !scan_waiting); memzero_explicit(&ui, sizeof(ui));
+  assert(!ui.operation && !scan_waiting);
   uint64_t session; assert(!nw_wifi_control_attach(&session));
   u8 bytes[64]; struct nw_control_builder info;
   assert(!nw_control_begin(&info, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_INFO, 1, session, 0, 0));
@@ -257,6 +258,17 @@ static void scan_frequencies_reach_the_supplicant(void) {
   assert(frequencies && length == 4 && get_unaligned_le32(frequencies) == 2437);
   const u8 *ssid = sent_scan_attribute(NW_CONTROL_ATTR_SSID, &length); assert(ssid && length == 6 && !memcmp(ssid, name, 6));
   ticks += 12001; nw_mainline_run();
+  const struct nw_wifi_events callbacks = {.scan_done = scan_completed}; nw_wifi_set_events(&callbacks);
+  unsigned completed = scan_completions;
+  assert(!nw_wifi_scan_frequencies(NULL, 0, two, ARRAY_SIZE(two))); nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
+  assert(!nw_wifi_scan_frequencies(name, 6, two + 1, 1));
+  event(NW_CONTROL_SCAN_DONE, 0, NULL);
+  assert(scan_waiting && scan_completions == completed);
+  nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
+  frequencies = sent_scan_attribute(NW_CONTROL_ATTR_SCAN_FREQUENCIES, &length);
+  assert(frequencies && length == 4 && get_unaligned_le32(frequencies) == 5180);
+  event(NW_CONTROL_SCAN_DONE, 0, NULL);
+  assert(!scan_waiting && scan_completions == completed + 1);
   /* A plain scan names no channel; more channels than the request holds are refused, the caller scans every band instead. */
   assert(!nw_wifi_scan(NULL, 0)); nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
   assert(!sent_scan_attribute(NW_CONTROL_ATTR_SCAN_FREQUENCIES, &length));
