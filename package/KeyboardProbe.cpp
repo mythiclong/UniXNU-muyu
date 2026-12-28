@@ -36,6 +36,7 @@ extern "C" IOService *sheng_keyboard_cover_allocate(void);
 extern "C" IOService *uke_cover_sensor_allocate(void);
 extern "C" bool uke_cover_sensor_publish(IOService *, bool);
 extern "C" void sheng_keyboard_cover_input(IOService *, const uint8_t *, uint32_t);
+extern "C" void sheng_keyboard_cover_cancel_touch(IOService *, const uint8_t *);
 extern "C" void sheng_keyboard_cover_enable(IOService *, bool);
 extern "C" void sheng_keyboard_cover_output_sink(void (*)(void *, uint8_t), void *);
 extern "C" void sheng_keyboard_cover_backlight_sink(void (*)(void *, uint8_t), void *);
@@ -127,7 +128,7 @@ struct Keyboard {
     bool attached, inputEnabled, lid, tablet, caps, mic, micKeyDown, busInterrupt, gpioInterrupt, asleep;
     uint64_t hallPoll, hidRetry;
     uint64_t diagnosticDue;
-    uint32_t diagnosticEmpty, diagnosticBad, diagnosticKinds[4];
+    uint32_t diagnosticEmpty, diagnosticBad, diagnosticKinds[4], sleepIrqs;
     bool diagnostic;
     KeyboardTelemetry telemetry;
     KeyboardAuth authentication;
@@ -320,13 +321,13 @@ bool setupRails() {
     Region db, rsc;
     if (!mapRegion(kCmdDb, kCmdDbSize, db) || !mapRegion(kRsc, 0x10000, rsc)) return fail(2, -12);
     for (uint32_t i = 0; i < kCmdDbSize; i += 4) {const uint32_t w = rd32(db.va, i); memcpy(copy.bytes + i, &w, 4);}
-    const struct {const char *name; uint32_t address;} rails[] = {{"ldob22", 0x42800}, {"ldob23", 0x42900}};
+    const char *const rails[] = {"ldob22", "ldob23"};
     uint32_t addresses[2][3];
     const uint32_t values[2][3] = {{3300, 7, 1}, {1800, 7, 1}};
     for (unsigned i = 0; i < 2; ++i) {
         QcomRpmhResource resource{};
-        if (qcom_cmd_db_find(copy.bytes, kCmdDbSize, rails[i].name, &resource) ||
-            resource.address != rails[i].address) return fail(2, 0x100 + (int32_t)i);
+        if (qcom_cmd_db_find(copy.bytes, kCmdDbSize, rails[i], &resource) ||
+            !resource.address) return fail(2, 0x100 + (int32_t)i);
         addresses[i][0] = resource.address;
         addresses[i][1] = resource.address + 8;
         addresses[i][2] = resource.address + 4;
@@ -361,7 +362,7 @@ bool setupRails() {
         if (error) return fail(2, error);
     }
     const bool wake = channels >= kFirstWakeTcs + kWakeTcsCount && programWake(rsc.va, layout, slots, addresses, values);
-    IOLog("UKE KBD: ldob22=3300mV ldob23=1800mV wake=%u\n", wake);
+    IOLog("UKE KBD: ldob22=3300mV(0x%x) ldob23=1800mV(0x%x) wake=%u\n", addresses[0][0], addresses[1][0], wake);
     return true;
 }
 
@@ -606,7 +607,7 @@ void releaseInputs() {
     if (!hid) return;
     sheng_keyboard_cover_input(hid, keyboard, sizeof keyboard);
     sheng_keyboard_cover_input(hid, consumer, sizeof consumer);
-    sheng_keyboard_cover_input(hid, touchpad, sizeof touchpad);
+    sheng_keyboard_cover_cancel_touch(hid, touchpad);
 }
 
 // The controller's side of the input state: touchpad reports, indicator LEDs and the backlight.
@@ -902,10 +903,13 @@ bool recoverController() {
     IOSimpleLockUnlockEnableInterrupt(kb->busLock, state);
     for (unsigned i = 0; i < 20 && mainCommandActive(); ++i) IOSleep(1);
     if (!setupBus()) return false;
-    if (handleFrame() > 0) {
+    const uint32_t announced = __atomic_load_n(&kb->mcuIrqs, __ATOMIC_ACQUIRE);
+    if (handleFrame() >= 0 && (kb->frame[0] & 0x7fu) == 0x57) {
+        kb->service.seen = announced;
         IOLog("UKE KBD: GENI recovered with running MCU\n");
-    } else if (!startController()) {
-        return false;
+    } else {
+        kb->authentication.reset();
+        if (!startController()) return false;
     }
     invalidateOutput();
     bump(18);
@@ -930,29 +934,35 @@ void notePowerChange() {
     const uint32_t sequence = __atomic_load_n(&gPowerEvents, __ATOMIC_ACQUIRE);
     if (sequence == kb->powerSeen) return;
     kb->powerSeen = sequence;
+    const bool wasAsleep = kb->asleep;
     kb->asleep = __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE);
     native_keyboard_stats[20] = kb->asleep;
     if (kb->asleep) {
         releaseInputs();
+        if (kb->diagnostic) kb->sleepIrqs = __atomic_load_n(&kb->mcuIrqs, __ATOMIC_ACQUIRE);
         setControllerAwake(false);
         return;
     }
 
     releaseInputs();
+    const uint32_t beforeWake = __atomic_load_n(&kb->mcuIrqs, __ATOMIC_ACQUIRE);
+    if (kb->diagnostic && wasAsleep)
+        IOLog("UKE KBD RESUME: irq_delta=%u pending=%u pin=%u\n", beforeWake - kb->sleepIrqs,
+              rd32(pin(PinIrq), kIntrStatus) & 1u, unsigned(level(PinIrq)));
     setControllerAwake(true);
     IOSleep(25);
     readHall();
     invalidateOutput();
     kb->service.readDue = kb->service.outputDue = 0;
+    kb->service.readFailures = 0;
     kb->service.powerDue = kb->attached ? nowMs() : UINT64_MAX;
     kb->service.pollDue = nowMs() + KeyboardService::pollMs;
     kb->service.statePending = kb->attached;
-    if (kb->service.recovering) kb->service.recoveryDue = nowMs();
-    else {
-        // The first wake frame may contain stale input. Preserve any
-        // attachment update while letting the next frame carry fresh input.
-        const uint32_t irqs = __atomic_load_n(&kb->mcuIrqs, __ATOMIC_ACQUIRE);
-        if (handleFrame(false) > 0 && kb->service.seen != irqs) ++kb->service.seen;
+    if (kb->service.recovering || !setupClocks() || !setupBus()) {
+        kb->service.recovering = true;
+        kb->service.recoveryDue = nowMs();
+    } else if (kb->service.seen != beforeWake) {
+        if (handleFrame(false) >= 0) kb->service.seen = beforeWake;
     }
 }
 
@@ -1025,7 +1035,7 @@ void serve() {
         }
         kb->service.step(io);
         KeyboardAuthIO auth;
-        kb->authentication.step(auth);
+        if (!kb->service.recovering) kb->authentication.step(auth);
         keyboardDiagnostic();
         if (kb->hidRetry && nowMs() >= kb->hidRetry) publishCover();
         const uint64_t next = kb->service.deadline(nowMs(), io.irqs());

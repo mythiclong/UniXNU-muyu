@@ -221,6 +221,13 @@ class UkeMagicTrackpad : public IOHIDDevice {
     };
     TrackedContact slots[15]{};
     bool anyWasActive = false;
+    int16_t lastContactX = 0;
+    int16_t lastContactY = 0;
+    uint8_t prevButton = 0;
+    bool clickLockActive = false;
+    int16_t clickLockX = 0;
+    int16_t clickLockY = 0;
+    uint64_t clickReleaseUntilMs = 0;
     bool threeAnchorValid = false;
     int32_t threeAnchorX = 0;
     int32_t threeAnchorY = 0;
@@ -267,16 +274,60 @@ class UkeMagicTrackpad : public IOHIDDevice {
                 curActive[id] = true;
                 curX[id] = static_cast<int16_t>(scaledX - (kMt2MaxX / 2));
                 curY[id] = static_cast<int16_t>((kMt2MaxY / 2) - scaledY);
+                lastContactX = curX[id];
+                lastContactY = curY[id];
                 ++activeCount;
             }
+        }
+        if (button != 0 && activeCount == 0) {
+            curActive[0] = true;
+            curX[0] = lastContactX;
+            curY[0] = lastContactY;
+            activeCount = 1;
         }
 
         const bool inputActive = (activeCount > 0) || (button != 0);
         if (!inputActive && !anyWasActive) {
+            prevButton = 0;
+            clickLockActive = false;
             threeAnchorValid = false;
             threeAddX = threeAddY = 0;
             return kIOReturnSuccess;
         }
+        if (activeCount == 1) {
+            unsigned sId = 0;
+            for (unsigned id = 0; id < 15; ++id) {
+                if (curActive[id]) { sId = id; break; }
+            }
+            const uint64_t nowMs = coverNowMs();
+            if (button != 0 && prevButton == 0) {
+                clickLockActive = true;
+                clickLockX = curX[sId];
+                clickLockY = curY[sId];
+                clickReleaseUntilMs = 0;
+            } else if (button == 0 && prevButton != 0 && clickLockActive) {
+                clickReleaseUntilMs = nowMs + 60ull;
+            }
+            if (clickLockActive) {
+                if (button == 0 && nowMs >= clickReleaseUntilMs) {
+                    clickLockActive = false;
+                } else {
+                    int32_t dx = static_cast<int32_t>(curX[sId]) - static_cast<int32_t>(clickLockX);
+                    if (dx < 0) dx = -dx;
+                    int32_t dy = static_cast<int32_t>(curY[sId]) - static_cast<int32_t>(clickLockY);
+                    if (dy < 0) dy = -dy;
+                    if (dx <= 180 && dy <= 180) {
+                        curX[sId] = clickLockX;
+                        curY[sId] = clickLockY;
+                    } else {
+                        clickLockActive = false;
+                    }
+                }
+            }
+        } else {
+            clickLockActive = false;
+        }
+        prevButton = button;
 
         // On the compact 94x42mm Pad 7 trackpad, 3 side-by-side fingers only have ~45-55%
         // of the pad width/height to travel. Apply a smooth 1.8x centroid displacement gain
@@ -324,11 +375,8 @@ class UkeMagicTrackpad : public IOHIDDevice {
         // timestamps so I2C FIFO bursts never produce velocity spikes or beat jitter.
         const uint64_t frameUs = trackpadFrameUs();
         const uint64_t nowRelUs = (coverNowMs() - startMs) * 1000ull;
-        if (!anyWasActive) {
-            lastTsUs = (nowRelUs > lastTsUs + frameUs) ? nowRelUs : (lastTsUs + frameUs);
-        } else {
-            lastTsUs += frameUs;
-        }
+        constexpr uint64_t kMinStepUs = 2000ull;
+        lastTsUs = (nowRelUs >= lastTsUs + kMinStepUs) ? nowRelUs : (lastTsUs + kMinStepUs);
         uint64_t relMs = lastTsUs / 1000ull;
         rep[0] = 0x02u;  // ReportID
         rep[1] = button;
@@ -358,10 +406,10 @@ class UkeMagicTrackpad : public IOHIDDevice {
                 const bool wasActive = slots[id].active;
                 const uint8_t ftype = wasActive ? slots[id].fingerType : allocFingerType();
                 const uint8_t state = wasActive ? kMt2StateActive : kMt2StateStart;
-                const uint8_t major = button ? 40u : 20u;
-                const uint8_t minor = button ? 40u : 20u;
-                const uint8_t size  = button ? 20u : 10u;
-                const uint8_t pressure = button ? 160u : 5u;
+                const uint8_t major = 20u;
+                const uint8_t minor = 20u;
+                const uint8_t size  = 10u;
+                const uint8_t pressure = button ? 120u : 5u;
                 packMt2Finger(rep + kMt2HeaderBytes + outCount * kMt2FingerBytes,
                               curX[id], curY[id], ftype, state, major, minor, size, pressure,
                               static_cast<uint8_t>(id + 1u));
@@ -536,8 +584,10 @@ public:
                 0xA1, 0x00, 0x00, 0x05, 0x00, 0xFC, 0x01,
                 0x11, 0x00,
                 0xD9, wL, wH, 0x00, 0x00, hL, hH, 0x00, 0x00, 0x44, 0xE3, 0x52, 0xFF, 0xBD, 0x1E, 0xE4, 0x26,
+                0x05, 0x00,
                 0x7F, 0x00, 0x00, 0x00, 0x00
             };
+            static_assert(sizeof b == 1 + 0x49, "MT2 DB feature length");
             memcpy(out, b, sizeof b); outLen = sizeof b;
         } else {
             return kIOReturnUnsupported;
@@ -675,7 +725,7 @@ class ShengKeyboardCover : public IOHIDDevice {
             mt2->submitTouchpadFrame(in, surfaceOn);
             return kIOReturnSuccess;
         }
-        const uint8_t rawButtons = in[1] & 0x03u;
+        const uint8_t rawButtons = surfaceOn ? in[1] & 0x03u : 0;
         uint8_t activeCount = 0;
         uint8_t ids[WN8030_TOUCHPAD_FINGERS] = {};
         int32_t xs[WN8030_TOUCHPAD_FINGERS] = {};
@@ -698,20 +748,17 @@ class ShengKeyboardCover : public IOHIDDevice {
 
         const uint64_t now = coverNowMs();
         int32_t dx = 0, dy = 0, vwheel = 0, hpan = 0;
-        uint8_t outButtons = 0;
-        if (rawButtons & 1u) {
-            outButtons = (activeCount >= 2) ? 0x02u : 0x01u;
-            tp.physClickSeen = true;
-            tp.tapCandidate = false;
-        } else if (rawButtons & 2u) {
-            outButtons = 0x02u;
+        const uint8_t outButtons = !rawButtons ? 0 : tp.prevButtons ? tp.prevButtons :
+            ((rawButtons & 2u) || activeCount >= 2) ? 2 : 1;
+        const bool buttonEdge = outButtons != tp.prevButtons;
+        if (outButtons || tp.prevButtons) {
             tp.physClickSeen = true;
             tp.tapCandidate = false;
         }
 
         if (activeCount == 0) {
             uint8_t tapButton = 0;
-            if (tp.tapCandidate && !tp.physClickSeen && !tp.threeFired &&
+            if (surfaceOn && tp.tapCandidate && !tp.physClickSeen && !tp.threeFired &&
                 (now - tp.touchStartMs) <= kTapMaxMs && tp.tapMoveTotal <= kTapMaxMove) {
                 tapButton = (tp.maxFingers >= 2) ? 0x02u : 0x01u;
             }
@@ -722,7 +769,7 @@ class ShengKeyboardCover : public IOHIDDevice {
             tp.accX = tp.accY = tp.accScrollX = tp.accScrollY = 0;
             tp.maxFingers = 0;
             tp.tapCandidate = false;
-            tp.physClickSeen = false;
+            tp.physClickSeen = outButtons != 0;
             tp.tapMoveTotal = 0;
 
             if (tapButton) {
@@ -744,6 +791,21 @@ class ShengKeyboardCover : public IOHIDDevice {
             tp.tapMoveTotal = 0;
         }
         if (activeCount > tp.maxFingers) tp.maxFingers = activeCount;
+
+        if (activeCount >= 2 && (outButtons || buttonEdge)) {
+            tp.trackingTwo = tp.trackingThree = false;
+            unsigned finger = 0;
+            while (finger < activeCount && ids[finger] != tp.oneId) ++finger;
+            if (outButtons == 1 && tp.trackingOne && finger < activeCount) {
+                xs[0] = xs[finger]; ys[0] = ys[finger]; ids[0] = ids[finger];
+                activeCount = 1;
+            } else {
+                tp.trackingOne = false;
+                if (!buttonEdge) return kIOReturnSuccess;
+                tp.prevButtons = outButtons;
+                return dispatchPointer(outButtons, 0, 0, 0, 0);
+            }
+        }
 
         if (activeCount >= 3) {
             // 3-finger swipe -> Mission Control (Ctrl+Up), App Expose (Ctrl+Down), Switch Space (Ctrl+Left/Right).
@@ -788,8 +850,7 @@ class ShengKeyboardCover : public IOHIDDevice {
                     tp.tapMoveTotal += (rx < 0 ? -rx : rx) + (ry < 0 ? -ry : ry);
                     if (tp.tapMoveTotal > kTapMaxMove) tp.tapCandidate = false;
                     // 828 cpi macOS pointer consumes raw counts directly.
-                    dx = rx;
-                    dy = ry;
+                    if (!buttonEdge) { dx = rx; dy = ry; }
                 }
             } else {
                 tp.trackingOne = true;
@@ -815,6 +876,7 @@ class ShengKeyboardCover : public IOHIDDevice {
                     // Match macOS default Natural Scrolling (fingers down -> content down).
                     hpan   =  (tp.accScrollX / kScrollDiv);
                     vwheel = -(tp.accScrollY / kScrollDiv);
+                    if (vwheel || hpan) tp.tapCandidate = false;
                     tp.accScrollX -= hpan * kScrollDiv;
                     tp.accScrollY += vwheel * kScrollDiv;
                 }
@@ -833,7 +895,7 @@ class ShengKeyboardCover : public IOHIDDevice {
         return kIOReturnSuccess;
     }
 
-    static IOReturn submitAction(OSObject *owner, void *bytes, void *length, void *, void *) {
+    static IOReturn submitAction(OSObject *owner, void *bytes, void *length, void *cancelTouch, void *) {
         ShengKeyboardCover *self = OSDynamicCast(ShengKeyboardCover, owner);
         if (!self) return kIOReturnBadArgument;
         const uintptr_t count = reinterpret_cast<uintptr_t>(length);
@@ -841,6 +903,7 @@ class ShengKeyboardCover : public IOHIDDevice {
         if (!self->inputReport || !count || count > kLongestReport) return kIOReturnBadArgument;
         auto *reportBytes = static_cast<uint8_t *>(bytes);
         if (!self->lidSensor && reportBytes[0] == WN8030_TOUCHPAD_ID && count == WN8030_TOUCHPAD_REPORT) {
+            if (cancelTouch) self->tp.tapCandidate = false;
             return self->handleTouchpadFrame(reportBytes);
         }
         return self->dispatchRawReport(reportBytes, count);
@@ -874,11 +937,11 @@ public:
                                reinterpret_cast<void *>(sizeof report)) == kIOReturnSuccess;
     }
 
-    void submit(const uint8_t *bytes, uint32_t length) {
+    void submit(const uint8_t *bytes, uint32_t length, bool cancelTouch = false) {
         if (!gate || !bytes || !length || !validInputLength(bytes, length)) return;
         uint8_t copy[kLongestReport];
         memcpy(copy, bytes, length);
-        gate->runAction(&ShengKeyboardCover::submitAction, copy, reinterpret_cast<void *>(uintptr_t(length)));
+        gate->runAction(&ShengKeyboardCover::submitAction, copy, reinterpret_cast<void *>(uintptr_t(length)), cancelTouch ? this : nullptr);
     }
     void setEnabled(bool on) {
         const uint8_t value = on ? 1 : 0;
@@ -1010,8 +1073,7 @@ public:
             return kIOReturnSuccess;
         });
         if (mt2) {
-            mt2->stop(provider);
-            mt2->detach(provider);
+            mt2->terminate(kIOServiceRequired);
             OSSafeReleaseNULL(mt2);
         }
         IOHIDDevice::stop(provider);
@@ -1040,6 +1102,10 @@ extern "C" bool uke_cover_sensor_publish(IOService *device, bool closed) {
 extern "C" void sheng_keyboard_cover_input(IOService *device, const uint8_t *report, uint32_t length) {
     ShengKeyboardCover *cover = OSDynamicCast(ShengKeyboardCover, device);
     if (cover) cover->submit(report, length);
+}
+extern "C" void sheng_keyboard_cover_cancel_touch(IOService *device, const uint8_t *report) {
+    auto *cover = OSDynamicCast(ShengKeyboardCover, device);
+    if (cover) cover->submit(report, WN8030_TOUCHPAD_REPORT, true);
 }
 extern "C" void sheng_keyboard_cover_enable(IOService *device, bool enabled) {
     ShengKeyboardCover *cover = OSDynamicCast(ShengKeyboardCover, device);

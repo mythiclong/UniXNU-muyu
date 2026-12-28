@@ -434,6 +434,10 @@ bool ready() {
         else if(gUncertain)return false;
     }
     if(!gApp) {
+        if(uke_devauth_image_size<64 || uke_devauth_image[4]!=2) {
+            IOLog("UKE KBD AUTH: missing or invalid ELF64 devauth image bytes=%u\n",uke_devauth_image_size);
+            return false;
+        }
         if(!gImage.data && !allocate(gImage,uke_devauth_image_size))return false;
         memcpy(gImage.data,uke_devauth_image,uke_devauth_image_size);
         QArg load[3]={{const_cast<char *>(name),7,0},{nullptr,0,kImageObject},{nullptr,0,0}};
