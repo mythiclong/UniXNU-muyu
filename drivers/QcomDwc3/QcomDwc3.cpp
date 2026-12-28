@@ -1261,6 +1261,10 @@ void wantRole(int role, uint32_t generation = 0) {
 }
 // What is known now, by ucsi_partner_change: the port manager when it answered, which tells a USB host from a charger and a peripheral; the
 // charger firmware's online value until then, or if UCSI does not come up.
+bool usbRootActive() {
+    unsigned v = 0;
+    return PE_parse_boot_argn("usb-root", &v, sizeof v) && v != 0;
+}
 void cableChanged(int lane = -1) {
     int role = gVbusOn > 0 ? kRoleDevice : kRoleNone;
     if (gUcsi.status_valid) {
@@ -1278,19 +1282,34 @@ void cableChanged(int lane = -1) {
     } else if (!gUcsi.status_valid) {
         role = kRoleDevice;
     }
+    if (usbRootActive() && gRoleApplied == kRoleHost && role != kRoleHost) {
+        printf("[usb otg] usb-root active: keeping kRoleHost (blocking switch to %d, ucsi=%d valid=%u)\n",
+               role, gUcsi.state, gUcsi.status_valid);
+        return;
+    }
     const uint32_t generation = gUcsi.connection_generation + (gForceHost ? 1u : 0u);
     __atomic_store_n(&gUkeReportedRole, (static_cast<uint64_t>(generation) << 32) |
                      (static_cast<uint32_t>(lane + 1) << 8) | (role + 1u), __ATOMIC_RELEASE);
     wantRole(role, generation);
 #else
     (void)lane;
+    if (usbRootActive() && gRoleApplied == kRoleHost && (gForceHost ? kRoleHost : role) != kRoleHost) {
+        printf("[usb otg] usb-root active: keeping kRoleHost (blocking switch to %d, ucsi=%d valid=%u)\n",
+               role, gUcsi.state, gUcsi.status_valid);
+        return;
+    }
     wantRole(gForceHost ? kRoleHost : role);
 #endif
 }
 void forceHostThread(void *seconds, wait_result_t) {
     IOSleep((uint32_t)reinterpret_cast<uintptr_t>(seconds) * 1000);
     if (gUcsi.status_valid && gUcsi.connected && gRoleApplied == kRoleHost) {
-        printf("[usb otg] usb-host fallback skipped: UCSI host already active\n");
+        if (usbRootActive()) {
+            gForceHost = true;
+            printf("[usb otg] usb-host latched gForceHost=1 for usb-root (UCSI host active)\n");
+        } else {
+            printf("[usb otg] usb-host fallback skipped: UCSI host already active\n");
+        }
         return;
     }
     gForceHost = true;
@@ -1485,6 +1504,8 @@ bool enterHost() {
         nub->setDeviceMemory(ranges);
         nub->setName("usb-host0");
         nub->setProperty("bus-number", zero);
+        nub->setProperty("u1-init-disable", true);
+        nub->setProperty("u2-init-disable", true);
         if (nub->attach(IOService::getPlatform())) {
             nub->registerService();
             QcomDwc3Nub::route(nub);
@@ -1764,6 +1785,10 @@ extern "C" uint32_t qcom_ucsi_start(uint8_t *out) {return ucsi_start(&gUcsi, out
 extern "C" void qcom_ucsi_stop() {
     gUcsi = {};
     gVbusOn = -1;
+    if (usbRootActive() && gRoleApplied == kRoleHost) {
+        printf("[usb otg] qcom_ucsi_stop: usb-root active, keeping xHCI host\n");
+        return;
+    }
     cableChanged();
 }
 extern "C" bool qcom_ucsi_connection(uint32_t *generation, uint32_t *status) {

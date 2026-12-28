@@ -16,8 +16,11 @@ int sheng_wifi_firmware_read(const char *name, uint8_t **data, size_t *size);
  * to read SHNGROOT v2 volumes from an external USB-C SSD via IOMediaBSDClient
  * (cdevsw[major].d_open / d_read / d_close) before devfs/rootfs is mounted. */
 int muyu_usb_cdev_open(dev_t dev);
+int muyu_usb_cdev_open_rw(dev_t dev);
 int muyu_usb_cdev_read(dev_t dev, uint64_t byteOffset, uint32_t bytes, void *dst);
+int muyu_usb_cdev_write(dev_t dev, uint64_t byteOffset, uint32_t bytes, const void *src);
 void muyu_usb_cdev_close(dev_t dev);
+uint32_t muyu_msgbuf_copy(uint32_t *cursor, int *inited, char *dst, uint32_t maxBytes);
 #ifdef __cplusplus
 }
 #endif

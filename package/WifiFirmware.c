@@ -9,6 +9,7 @@
 #include <sys/conf.h>
 #include <sys/stat.h>
 #include <sys/errno.h>
+#include <sys/msgbuf.h>
 #include <IOKit/IOLib.h>
 #include "WifiFirmware.h"
 
@@ -74,8 +75,85 @@ int muyu_usb_cdev_read(dev_t dev, uint64_t byteOffset, uint32_t bytes, void *dst
   return err;
 }
 
+int muyu_usb_cdev_open_rw(dev_t dev) {
+  int maj = major(dev);
+  if (maj < 0 || maj >= nchrdev || !cdevsw[maj].d_open || !cdevsw[maj].d_read || !cdevsw[maj].d_write)
+    return ENXIO;
+#ifdef O_SHLOCK
+  int err = cdevsw[maj].d_open(dev, FREAD | FWRITE | O_SHLOCK, S_IFCHR, kernproc);
+  if (err == 0)
+    return 0;
+#endif
+  return cdevsw[maj].d_open(dev, FREAD | FWRITE, S_IFCHR, kernproc);
+}
+
+int muyu_usb_cdev_write(dev_t dev, uint64_t byteOffset, uint32_t bytes, const void *src) {
+  if (!src || !bytes) return EINVAL;
+  int maj = major(dev);
+  if (maj < 0 || maj >= nchrdev || !cdevsw[maj].d_write)
+    return ENXIO;
+  uio_t uio = uio_create(1, (off_t)byteOffset, UIO_SYSSPACE, UIO_WRITE);
+  if (!uio) return ENOMEM;
+  int err = uio_addiov(uio, CAST_USER_ADDR_T(src), (user_size_t)bytes);
+  if (!err) {
+    err = cdevsw[maj].d_write(dev, uio, 0);
+    if (!err && uio_resid(uio) != 0)
+      err = EIO;
+  }
+  uio_free(uio);
+  return err;
+}
+
 void muyu_usb_cdev_close(dev_t dev) {
   int maj = major(dev);
   if (maj >= 0 && maj < nchrdev && cdevsw[maj].d_close)
     (void)cdevsw[maj].d_close(dev, FREAD, S_IFCHR, kernproc);
+}
+
+uint32_t muyu_msgbuf_copy(uint32_t *cursor, int *inited, char *dst, uint32_t maxBytes) {
+  struct msgbuf *m = msgbufp;
+  if (!cursor || !inited || !dst || !maxBytes) return 0;
+  if (!m || !m->msg_bufc || m->msg_size <= 1 || m->msg_magic != MSG_MAGIC) return 0;
+  uint32_t size = (uint32_t)m->msg_size;
+  int wx = m->msg_bufx;
+  if (wx < 0 || (uint32_t)wx >= size) return 0;
+  uint32_t write = (uint32_t)wx;
+  uint32_t copied = 0;
+
+  if (!*inited) {
+    *inited = 1;
+    uint32_t start = 0, avail = write;
+    if (m->msg_bufc[write] != '\0') {
+      start = write;
+      avail = size;
+    }
+    if (avail > maxBytes) {
+      start = (write + size - maxBytes) % size;
+      avail = maxBytes;
+    }
+    if (avail) {
+      uint32_t first = size - start;
+      if (first > avail) first = avail;
+      memcpy(dst, m->msg_bufc + start, first);
+      if (avail > first) memcpy(dst + first, m->msg_bufc, avail - first);
+      copied = avail;
+    }
+    *cursor = write;
+    return copied;
+  }
+
+  uint32_t cur = *cursor;
+  if (cur >= size) cur = write;
+  if (cur == write) return 0;
+  uint32_t avail = (write >= cur) ? (write - cur) : (size - cur + write);
+  if (avail > maxBytes) {
+    cur = (write + size - maxBytes) % size;
+    avail = maxBytes;
+  }
+  uint32_t first = size - cur;
+  if (first > avail) first = avail;
+  memcpy(dst, m->msg_bufc + cur, first);
+  if (avail > first) memcpy(dst + first, m->msg_bufc, avail - first);
+  *cursor = write;
+  return avail;
 }

@@ -745,6 +745,9 @@ void governorThread(void *, wait_result_t) {
         rec.flags = (boost ? 1 : 0) | (framing ? 2 : 0);
         IOLockLock(gLock);
         snapshotBegin(t, ns, cpuBusy, rec.flags);
+        ShengThermalBoostSnapshot tsnap = {};
+        const bool thermalFresh = sheng_thermal_boost_snapshot(&tsnap) && tsnap.sample_count && tsnap.sample_ns &&
+            gSnapshot.sampleNs >= tsnap.sample_ns && (gSnapshot.sampleNs - tsnap.sample_ns) <= 2000000000ull;
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
             if (!w.va || !(rd32(w.va, kRegEnable) & 1)) {
@@ -797,16 +800,12 @@ void governorThread(void *, wait_result_t) {
             const bool boostAllowed = gBoostEnabled && l.hasBoost && boostAdmitted(d, gSnapshot.sampleNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0);
             if (boostAllowed && busy[d] >= 900)
                 want = l.count;
-            {
-                ShengThermalBoostSnapshot tsnap = {};
-                if (sheng_thermal_boost_snapshot(&tsnap) && tsnap.sample_count && tsnap.sample_ns &&
-                    gSnapshot.sampleNs >= tsnap.sample_ns && (gSnapshot.sampleNs - tsnap.sample_ns) <= 2000000000ull) {
-                    const uint32_t pct = thermalCapPercent(tsnap.cpu_mc[d], tsnap.over_any != 0);
-                    if (pct < 100u) {
-                        const uint64_t capKHz = (uint64_t)l.khz[nonTurboMax] * pct / 100ull;
-                        if (want > nonTurboMax) want = nonTurboMax;
-                        while (want > 0 && l.khz[want] > capKHz) --want;
-                    }
+            if (thermalFresh) {
+                const uint32_t pct = thermalCapPercent(tsnap.cpu_mc[d], tsnap.over_any != 0);
+                if (pct < 100u) {
+                    const uint64_t capKHz = (uint64_t)l.khz[nonTurboMax] * pct / 100ull;
+                    if (want > nonTurboMax) want = nonTurboMax;
+                    while (want > 0 && l.khz[want] > capKHz) --want;
                 }
             }
             if (want > cur[d]) {

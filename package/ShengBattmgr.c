@@ -302,7 +302,9 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
 {
     if (b->poisoned || !data || length < 12 || le32(data) != SHENG_BATTMGR_OWNER) {b->ignored++; return BmIgnored;}
     const uint32_t type = le32(data + 4), opcode = le32(data + 8);
-    if (opcode == SHENG_BATTMGR_OP_NOTIFICATION && type == SHENG_BATTMGR_TYPE_NOTIFY && length == 16) {
+    if (type == SHENG_BATTMGR_TYPE_NOTIFY &&
+        ((opcode == SHENG_BATTMGR_OP_NOTIFICATION && length == 16) ||
+         (opcode == SHENG_BATTMGR_OP_BOARD_GET && length >= 12))) {
         b->notifications++;
         sheng_battmgr_refresh(b, 0);
         return BmNotified;

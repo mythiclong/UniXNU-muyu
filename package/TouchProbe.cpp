@@ -130,7 +130,7 @@ struct Session {
     // Frame loop evidence.
     uint32_t reads, bad, irqHigh, irqSeen, irqIdle, peeks, fresh, lastType;
     uint8_t head[24], thp[24];
-    int mn, mx;
+    bool matrixReady;
     int loopRc = 99;                  // engine loopback self-test (99 = not run)
     uint8_t loopRx[16];
     uint32_t loopTxIn, loopRxIn;
@@ -241,8 +241,16 @@ void traceRows(const Session &s) {
     f.add(" bad%u", s.bad);
     f.add(" irq%u", s.irqHigh);
     f.add(" seen%u", s.irqSeen);
-    f.add(" min%d", static_cast<unsigned>(s.mn));
-    f.add(" max%d head", static_cast<unsigned>(s.mx));
+    int minimum = 0, maximum = 0;
+    if (s.matrixReady) {
+        minimum = maximum = s.matrix[0];
+        for (unsigned index = 1; index < NVT_NODES; ++index) {
+            if (s.matrix[index] < minimum) minimum = s.matrix[index];
+            if (s.matrix[index] > maximum) maximum = s.matrix[index];
+        }
+    }
+    f.add(" min%d", static_cast<unsigned>(minimum));
+    f.add(" max%d head", static_cast<unsigned>(maximum));
     for (unsigned k = 0; k < 24; ++k) f.hex(s.head[k]);
     Out d = {native_touch_trace[4], sizeof native_touch_trace[4], 0};
     d.p[0] = 0;
@@ -660,7 +668,8 @@ static void touchThread(void *, wait_result_t) {
         unsigned tick = 0, rowTick = 0, hbTick = 0;
         uint64_t consoleHeartbeatNs = 0;
         bool consoleHeartbeatPrinted = false;
-        s->mn = 0; s->mx = 0;
+        unsigned diagLog = 0;
+        PE_parse_boot_argn("uke-diag-log", &diagLog, sizeof diagLog);
         // Event driven (upstream sheng int-189): the controller pulses its interrupt line (GPIO 54, rising edge,
         // devicetree novatek,irq-gpio flags 0x2001) for every frame, the TLMM raises its summary interrupt, the
         // handler acknowledges it and wakes this thread, which then reads the frame. Nothing wakes while nobody
@@ -719,9 +728,7 @@ static void touchThread(void *, wait_result_t) {
                 const uint64_t processAt = mach_absolute_time();
                 int16_t *matrix = s->matrix;
                 nvt_frame_matrix(s->frame, matrix);
-                int mn = matrix[0], mx = matrix[0];
-                for (unsigned q = 1; q < NVT_NODES; ++q) {if (matrix[q] < mn) mn = matrix[q]; if (matrix[q] > mx) mx = matrix[q];}
-                s->mn = mn; s->mx = mx;
+                s->matrixReady = true;
                 struct nvt_contact out[NVT_SLOTS];
                 native_touch_loop_step = 6;
                 const int n = nvt_touch_process(s->core, matrix, type, out, NVT_SLOTS);
@@ -762,18 +769,17 @@ static void touchThread(void *, wait_result_t) {
                 if (nvt_set_custom_cmd(&s->chip, 0x01, 0x02)) native_touch_doze[1] = native_touch_doze[1] + 1;
             }
             if (!irqArmed) IOSleep(pollOnly ? 2 : 10);   // fallback / diagnosis only
-            if ((++hbTick & 127) == 0) {   // heartbeat ~1.3 s in poll mode: driver, report and edge counters with the finger set
+            if ((++hbTick & 127) == 0 && (diagLog || !consoleHeartbeatPrinted)) {
                 char hb[144];
                 snprintf(hb, sizeof hb, "f%u ok%u c%u hid%u %d,%d drv%u rpt%u r%d edge%u %u/%u irq%u",
                     native_touch_frames, native_touch_valid, native_touch_contacts, native_touch_hid_reports,
                     native_touch_last_x, native_touch_last_y, native_hid_input_results[3], native_hid_input_events[6],
                     (int)native_hid_input_results[6], native_touch_edge_stats[0], native_touch_edge_stats[1],
                     native_touch_edge_stats[2], native_touch_irq_stats[1]);
-                native_progress_touch_line(hb);
+                if (diagLog) native_progress_touch_line(hb);
                 uint64_t nowNs;
                 absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
                 const bool firstHeartbeat = !consoleHeartbeatPrinted;
-                // Keep sampling and the diagnostic state fresh; limit only screen log traffic.
                 if (firstHeartbeat || nowNs - consoleHeartbeatNs >= UINT64_C(10000000000)) {
                     consoleHeartbeatNs = nowNs;
                     consoleHeartbeatPrinted = true;

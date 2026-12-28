@@ -37,6 +37,9 @@ extern "C" {
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSString.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSSymbol.h>
+#include <libkern/c++/OSMetaClass.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <kern/debug.h>
@@ -77,8 +80,11 @@ volatile uint32_t native_ufs_utrl_ready = 0;
 volatile uint32_t native_ufs_uic_status = 0;
 volatile uint32_t native_ufs_uic_result = 0;
 int muyu_usb_cdev_open (dev_t dev);
+int muyu_usb_cdev_open_rw (dev_t dev);
 int muyu_usb_cdev_read (dev_t dev, uint64_t byteOffset, uint32_t bytes, void *dst);
+int muyu_usb_cdev_write (dev_t dev, uint64_t byteOffset, uint32_t bytes, const void *src);
 void muyu_usb_cdev_close (dev_t dev);
+uint32_t muyu_msgbuf_copy (uint32_t *cursor, int *inited, char *dst, uint32_t maxBytes);
 }
 
 class NativeUfs : public IOService {
@@ -1038,19 +1044,44 @@ static void hostWrite (unsigned offset, uint32_t value)
 static volatile bool gUsbRootReady = false;
 static dev_t gUsbRootDev = NODEV;
 static uint64_t gUsbRootBytes = 0;
+static uint64_t gUsbRootPartOffsetBytes = 0;
+static uint64_t gUsbRootPartBytes = 0;
+static bool gUsbLogWritable = false;
+static IOLock *gUsbRootReadLock = nullptr;
+
+static bool usbRootReopenLocked (int lastErr);
 
 static IOReturn usbRootRead4k (uint64_t lba, uint32_t blocks, void *dst)
 {
   if (!__atomic_load_n (&gUsbRootReady, __ATOMIC_ACQUIRE) || !dst || !blocks) {
     return kIOReturnBadArgument;
   }
-  const uint64_t byteOffset = lba * 4096ULL;
   const uint64_t byteLen = static_cast<uint64_t> (blocks) * 4096ULL;
-  if (byteLen > UINT32_MAX || byteOffset > gUsbRootBytes || byteLen > gUsbRootBytes - byteOffset) {
+  if (byteLen > UINT32_MAX) {
     return kIOReturnBadArgument;
   }
-  const int err = muyu_usb_cdev_read (gUsbRootDev, byteOffset, static_cast<uint32_t> (byteLen), dst);
-  return err == 0 ? kIOReturnSuccess : kIOReturnIOError;
+  if (gUsbRootReadLock) IOLockLock (gUsbRootReadLock);
+  for (unsigned attempt = 1; attempt <= 5; ++attempt) {
+    const uint64_t byteOffset = gUsbRootPartOffsetBytes + lba * 4096ULL;
+    if (gUsbRootDev == NODEV || byteOffset > gUsbRootBytes || byteLen > gUsbRootBytes - byteOffset) {
+      if (usbRootReopenLocked (ENXIO)) continue;
+      if (attempt < 5) IOSleep (20u * attempt);
+      continue;
+    }
+    const int err = muyu_usb_cdev_read (gUsbRootDev, byteOffset, static_cast<uint32_t> (byteLen), dst);
+    if (err == 0) {
+      if (gUsbRootReadLock) IOLockUnlock (gUsbRootReadLock);
+      return kIOReturnSuccess;
+    }
+    printf ("NativeUfs: usb-root read err=%d (attempt %u/5, lba=%llu blocks=%u)\n",
+            err, attempt, static_cast<unsigned long long> (lba), blocks);
+    if (err == ENXIO || attempt == 2) {
+      if (usbRootReopenLocked (err)) continue;
+    }
+    if (attempt < 5) IOSleep (20u * attempt);
+  }
+  if (gUsbRootReadLock) IOLockUnlock (gUsbRootReadLock);
+  return kIOReturnIOError;
 }
 
 // Completion interrupt and UFSHCI 4.0 MCQ hooks of RootCommands.h; defined after it.
@@ -3501,15 +3532,152 @@ static const char *rootPartitionName (char buf[36])
 // waits for an external USB/SCSI IOMedia (whole disk or GPT partition) carrying a valid
 // SHNGROOT v2 manifest at offset 0, routes LUN 0 reads to it via cdevsw, and publishes
 // the exact same owner-verified NativeUfsBlock windows without touching internal UFS.
+extern "C" volatile uint32_t native_usb_stats[54];
+
+static bool usbHasClass (const char *name)
+{
+  const OSSymbol *sym = OSSymbol::withCString (name);
+  const bool present = sym && OSMetaClass::getMetaClassWithName (sym) != nullptr;
+  if (sym) sym->release ();
+  return present;
+}
+
+static unsigned usbCountClass (const char *name)
+{
+  OSDictionary *matching = IOService::serviceMatching (name);
+  OSIterator *it = matching ? IOService::getMatchingServices (matching) : nullptr;
+  OSSafeReleaseNULL (matching);
+  unsigned count = 0;
+  while (it && it->getNextObject ()) ++count;
+  OSSafeReleaseNULL (it);
+  return count;
+}
+
+static void usbRootDiagnosticFailure (const char *reason, const char *lastNote)
+{
+  native_ufs_root_failure = reason;
+  int used = snprintf (
+    gRootDiagnosticText, sizeof (gRootDiagnosticText),
+    "USB ROOT FAILURE: %s (last=%s)\n"
+    "USB st=%d role=%08x ucsi=%08x/%08x cmd=%08x sts=%08x p1=%08x p2=%08x dev=%u vp=%08x\n"
+    "CLS hub=%u msi=%u msd=%u uas=%u scsi=%u sbc=%u\n"
+    "CNT dev=%u if=%u hub=%u msi=%u msd=%u uas=%u sn=%u s0=%u bsd=%u med=%u\n",
+    reason, lastNote ? lastNote : "none",
+    static_cast<int32_t> (native_usb_stats[0]),
+    native_usb_stats[44],
+    native_usb_stats[40], native_usb_stats[41],
+    native_usb_stats[47], native_usb_stats[48],
+    native_usb_stats[49], native_usb_stats[50],
+    native_usb_stats[52], native_usb_stats[53],
+    usbHasClass ("AppleUSBHub"),
+    usbHasClass ("IOUSBMassStorageInterfaceNub"),
+    usbHasClass ("IOUSBMassStorageDriver"),
+    usbHasClass ("IOUSBMassStorageUASDriver"),
+    usbHasClass ("IOSCSIPeripheralDeviceNub"),
+    usbHasClass ("IOSCSIPeripheralDeviceType00"),
+    usbCountClass ("IOUSBHostDevice"),
+    usbCountClass ("IOUSBHostInterface"),
+    usbCountClass ("AppleUSBHub"),
+    usbCountClass ("IOUSBMassStorageInterfaceNub"),
+    usbCountClass ("IOUSBMassStorageDriver"),
+    usbCountClass ("IOUSBMassStorageUASDriver"),
+    usbCountClass ("IOSCSIPeripheralDeviceNub"),
+    usbCountClass ("IOSCSIPeripheralDeviceType00"),
+    usbCountClass ("IOBlockStorageDriver"),
+    usbCountClass ("IOMedia"));
+  if (used < 0) used = 0;
+  if (used > static_cast<int> (sizeof (gRootDiagnosticText)) - 1) {
+    used = static_cast<int> (sizeof (gRootDiagnosticText)) - 1;
+  }
+
+  auto append = [&](const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
+    if (used >= static_cast<int> (sizeof (gRootDiagnosticText)) - 1) return;
+    va_list ap;
+    va_start (ap, fmt);
+    const int n = vsnprintf (gRootDiagnosticText + used, sizeof (gRootDiagnosticText) - static_cast<size_t> (used), fmt, ap);
+    va_end (ap);
+    if (n > 0) {
+      used += n;
+      if (used > static_cast<int> (sizeof (gRootDiagnosticText)) - 1) {
+        used = static_cast<int> (sizeof (gRootDiagnosticText)) - 1;
+      }
+    }
+  };
+  auto numU = [](IORegistryEntry *e, const char *k) -> unsigned {
+    OSNumber *n = e ? OSDynamicCast (OSNumber, e->getProperty (k)) : nullptr;
+    return n ? n->unsigned32BitValue () : 0u;
+  };
+
+  OSDictionary *mDev = IOService::serviceMatching ("IOUSBHostDevice");
+  OSIterator *itDev = mDev ? IOService::getMatchingServices (mDev) : nullptr;
+  OSSafeReleaseNULL (mDev);
+  unsigned shown = 0;
+  while (itDev && shown < 6 && used < static_cast<int> (sizeof (gRootDiagnosticText)) - 128) {
+    IORegistryEntry *e = OSDynamicCast (IORegistryEntry, itDev->getNextObject ());
+    if (!e) break;
+    append ("DEV[%04x:%04x c=%u/%u/%u s=%u] ",
+            numU (e, "idVendor"), numU (e, "idProduct"),
+            numU (e, "bDeviceClass"), numU (e, "bDeviceSubClass"),
+            numU (e, "bDeviceProtocol"), numU (e, "USBSpeed"));
+    ++shown;
+  }
+  OSSafeReleaseNULL (itDev);
+  if (shown) append ("\n");
+
+  OSDictionary *mIf = IOService::serviceMatching ("IOUSBHostInterface");
+  OSIterator *itIf = mIf ? IOService::getMatchingServices (mIf) : nullptr;
+  OSSafeReleaseNULL (mIf);
+  shown = 0;
+  while (itIf && shown < 6 && used < static_cast<int> (sizeof (gRootDiagnosticText)) - 128) {
+    IORegistryEntry *e = OSDynamicCast (IORegistryEntry, itIf->getNextObject ());
+    if (!e) break;
+    append ("IF[%u/%u/%u] ",
+            numU (e, "bInterfaceClass"), numU (e, "bInterfaceSubClass"),
+            numU (e, "bInterfaceProtocol"));
+    ++shown;
+  }
+  OSSafeReleaseNULL (itIf);
+  if (shown) append ("\n");
+
+  OSDictionary *mMed = IOService::serviceMatching ("IOMedia");
+  OSIterator *itMed = mMed ? IOService::getMatchingServices (mMed) : nullptr;
+  OSSafeReleaseNULL (mMed);
+  shown = 0;
+  while (itMed && shown < 8 && used < static_cast<int> (sizeof (gRootDiagnosticText)) - 128) {
+    IORegistryEntry *e = OSDynamicCast (IORegistryEntry, itMed->getNextObject ());
+    if (!e) break;
+    OSString *bsd = OSDynamicCast (OSString, e->getProperty (kIOBSDNameKey));
+    OSString *content = OSDynamicCast (OSString, e->getProperty ("Content"));
+    OSNumber *sz = OSDynamicCast (OSNumber, e->getProperty ("Size"));
+    OSBoolean *whole = OSDynamicCast (OSBoolean, e->getProperty ("Whole"));
+    append ("MED[%s %lluM w=%u c=%s] ",
+            bsd ? bsd->getCStringNoCopy () : "?",
+            static_cast<unsigned long long> (sz ? (sz->unsigned64BitValue () >> 20) : 0ULL),
+            (whole && whole->isTrue ()) ? 1u : 0u,
+            content ? content->getCStringNoCopy () : "?");
+    ++shown;
+  }
+  OSSafeReleaseNULL (itMed);
+  if (shown) append ("\n");
+
+  printf ("%s", gRootDiagnosticText);
+  if (gRootDiagnosticEnabled) panic ("%s", gRootDiagnosticText);
+}
+
+namespace { static void usbLogThread (void *, wait_result_t); }
+
 static void usbRootThread (void *arg, wait_result_t)
 {
   NativeUfs *owner = static_cast<NativeUfs *> (arg);
-  unsigned mode = 1;
+  unsigned mode = 1, usbLog = 0;
   PE_parse_boot_argn ("usb-root", &mode, sizeof (mode));
+  PE_parse_boot_argn ("usb-log", &usbLog, sizeof (usbLog));
   dev_t skipped[64] = {};
   unsigned skippedCount = 0;
+  char lastNote[96] = "none";
   printf ("NativeUfs: usb-root=%u scanner started (internal UFS untouched)\n", mode);
-  for (unsigned tick = 0; tick < 480; ++tick) {
+  const unsigned maxTicks = gRootDiagnosticEnabled ? 240u : 480u;
+  for (unsigned tick = 0; tick < maxTicks; ++tick) {
     OSDictionary *matching = IOService::serviceMatching ("IOMedia");
     OSIterator *iterator = matching ? IOService::getMatchingServices (matching) : nullptr;
     OSSafeReleaseNULL (matching);
@@ -3549,14 +3717,30 @@ static void usbRootThread (void *arg, wait_result_t)
         if (skipped[k] == dev) { seen = true; break; }
       }
       if (seen) continue;
+      OSBoolean *wholeObj = OSDynamicCast (OSBoolean, media->getProperty ("Whole"));
+      const bool isWhole = wholeObj && wholeObj->isTrue ();
+      OSBoolean *wrObj = OSDynamicCast (OSBoolean, media->getProperty ("Writable"));
+      const bool isWrProp = wrObj && wrObj->isTrue ();
+      if (usbLog != 0 && isWhole && tick < 20) continue;
       const char *bsdName = bsdObj ? bsdObj->getCStringNoCopy () : "?";
-      const int openErr = muyu_usb_cdev_open (dev);
+      bool openedRw = false;
+      int openErr = -1;
+      int rwErr = 0;
+      if (usbLog != 0) {
+        rwErr = muyu_usb_cdev_open_rw (dev);
+        if (rwErr == 0) { openedRw = true; openErr = 0; }
+        else openErr = muyu_usb_cdev_open (dev);
+      } else {
+        openErr = muyu_usb_cdev_open (dev);
+      }
       if (openErr != 0) {
+        snprintf (lastNote, sizeof (lastNote), "open %s err=%d", bsdName, openErr);
         if (tick % 20 == 0) printf ("NativeUfs: usb-root probe /dev/%s open err=%d\n", bsdName, openErr);
         continue;
       }
       const int readErr = muyu_usb_cdev_read (dev, 0, 4096, gScratch);
       if (readErr != 0) {
+        snprintf (lastNote, sizeof (lastNote), "read %s err=%d", bsdName, readErr);
         printf ("NativeUfs: usb-root probe /dev/%s read err=%d\n", bsdName, readErr);
         muyu_usb_cdev_close (dev);
         continue;
@@ -3565,9 +3749,62 @@ static void usbRootThread (void *arg, wait_result_t)
       uint64_t partBytes = mediaBytes;
       uint32_t m0 = le32 (gScratch), m1 = le32 (gScratch + 4);
       if (m0 != 0x474e4853U || m1 != 0x544f4f52U) {
-        // Fallback: if whole-disk MBR is present before partition IOMedia publishes, scan its 4 primary entries.
+        // Fallback 1: if whole-disk GPT is present (protective MBR ptype 0xee),
+        // scan its first 24 entries (LBA 2..7 already in gScratch[1024..4095]).
         bool mbrMatched = false;
-        if (gScratch[510] == 0x55 && gScratch[511] == 0xaa) {
+        if (memcmp (gScratch + 512, "EFI PART", 8) == 0) {
+          uint64_t entriesLba = 0;
+          uint32_t entryCount = 0, entrySize = 0;
+          memcpy (&entriesLba, gScratch + 512 + 72, sizeof (entriesLba));
+          memcpy (&entryCount, gScratch + 512 + 80, sizeof (entryCount));
+          memcpy (&entrySize, gScratch + 512 + 84, sizeof (entrySize));
+          if (entriesLba == 2 && entrySize == 128 && entryCount > 0) {
+            const unsigned n = entryCount < 24 ? entryCount : 24;
+            uint8_t *gptBuf = static_cast<uint8_t *> (IOMalloc (3072));
+            if (gptBuf) {
+              memcpy (gptBuf, gScratch + 1024, n * 128);
+              for (unsigned p = 0; p < n && !mbrMatched; ++p) {
+                uint64_t firstLba = 0, lastLba = 0;
+                memcpy (&firstLba, gptBuf + p * 128 + 32, sizeof (firstLba));
+                memcpy (&lastLba, gptBuf + p * 128 + 40, sizeof (lastLba));
+                if (!firstLba || lastLba <= firstLba) continue;
+                const uint64_t sectors = lastLba - firstLba + 1;
+                if (sectors < (1ULL << 21)) continue;
+                if (firstLba & 7ULL) {
+                  snprintf (lastNote, sizeof (lastNote), "gpt %s p%u unaligned=%llu",
+                            bsdName, p + 1, static_cast<unsigned long long> (firstLba));
+                  continue;
+                }
+                const uint64_t offBytes = firstLba * 512ULL;
+                const uint64_t lenBytes = sectors * 512ULL;
+                if (offBytes >= mediaBytes || lenBytes > mediaBytes - offBytes) continue;
+                const int gpErr = muyu_usb_cdev_read (dev, offBytes, 4096, gScratch);
+                if (gpErr == 0) {
+                  const uint32_t pm0 = le32 (gScratch), pm1 = le32 (gScratch + 4);
+                  if (pm0 == 0x474e4853U && pm1 == 0x544f4f52U) {
+                    partFirst4k = firstLba / 8ULL;
+                    partBytes = lenBytes;
+                    m0 = pm0; m1 = pm1;
+                    mbrMatched = true;
+                    printf ("NativeUfs: usb-root found SHNGROOT in /dev/%s GPT part %u (lba4k=%llu, %llu MiB)\n",
+                            bsdName, p + 1, static_cast<unsigned long long> (partFirst4k),
+                            static_cast<unsigned long long> (partBytes >> 20));
+                  } else {
+                    snprintf (lastNote, sizeof (lastNote), "gpt %s p%u %08x %08x", bsdName, p + 1, pm0, pm1);
+                  }
+                } else {
+                  snprintf (lastNote, sizeof (lastNote), "gpt %s p%u rderr=%d", bsdName, p + 1, gpErr);
+                }
+              }
+              IOFree (gptBuf, 3072);
+            }
+          } else {
+            snprintf (lastNote, sizeof (lastNote), "gpt %s bad hdr lba=%llu sz=%u cnt=%u",
+                      bsdName, static_cast<unsigned long long> (entriesLba), entrySize, entryCount);
+          }
+        }
+        // Fallback 2: if whole-disk MBR is present before partition IOMedia publishes, scan its 4 primary entries.
+        if (!mbrMatched && gScratch[510] == 0x55 && gScratch[511] == 0xaa) {
           uint8_t mbrParts[64];
           memcpy (mbrParts, gScratch + 0x1be, 64);
           for (unsigned p = 0; p < 4 && !mbrMatched; ++p) {
@@ -3593,6 +3830,10 @@ static void usbRootThread (void *arg, wait_result_t)
           }
         }
         if (!mbrMatched) {
+          if (strncmp (lastNote, "gpt ", 4) != 0) {
+            snprintf (lastNote, sizeof (lastNote), "skip %s %lluM %08x",
+                      bsdName, static_cast<unsigned long long> (mediaBytes >> 20), m0);
+          }
           printf ("NativeUfs: usb-root skip /dev/%s (%llu MiB, magic %08x %08x)\n",
                   bsdName, static_cast<unsigned long long> (mediaBytes >> 20), m0, m1);
           muyu_usb_cdev_close (dev);
@@ -3606,29 +3847,52 @@ static void usbRootThread (void *arg, wait_result_t)
         break;
       }
       bzero (layout, sizeof (*layout));
-      layout->userdataFirst = partFirst4k;
-      layout->userdataLast = partFirst4k + (partBytes / 4096ULL) - 1;
+      layout->userdataFirst = 0;
+      layout->userdataLast = (partBytes / 4096ULL) - 1;
+      const uint64_t savedOffset = partFirst4k * 4096ULL;
+      if (!gUsbRootReadLock) gUsbRootReadLock = IOLockAlloc ();
+      gUsbRootDev = dev;
+      gUsbRootBytes = mediaBytes;
+      gUsbRootPartOffsetBytes = savedOffset;
+      __atomic_store_n (&gUsbRootReady, true, __ATOMIC_RELEASE);
       parseRootManifest (layout, partBytes);
       if (layout->manifestStatus != 0) {
+        __atomic_store_n (&gUsbRootReady, false, __ATOMIC_RELEASE);
+        gUsbRootDev = NODEV;
+        gUsbRootBytes = 0;
+        gUsbRootPartOffsetBytes = 0;
         printf ("NativeUfs: usb-root /dev/%s invalid SHNGROOT status=%u\n", bsdName, layout->manifestStatus);
         IOFree (layout, sizeof (RootLayout));
         muyu_usb_cdev_close (dev);
         if (skippedCount < 64) skipped[skippedCount++] = dev;
         continue;
       }
-      printf ("NativeUfs: usb-root matched /dev/%s (%llu MiB, windows=%u, objects=%u)\n",
-              bsdName, static_cast<unsigned long long> (partBytes >> 20), layout->windows, layout->objects);
-      gUsbRootDev = dev;
-      gUsbRootBytes = mediaBytes;
-      __atomic_store_n (&gUsbRootReady, true, __ATOMIC_RELEASE);
+      printf ("NativeUfs: usb-root matched /dev/%s (%llu MiB, off=%llu, windows=%u, objects=%u, rw=%u rwErr=%d wrProp=%u)\n",
+              bsdName, static_cast<unsigned long long> (partBytes >> 20),
+              static_cast<unsigned long long> (savedOffset), layout->windows, layout->objects,
+              openedRw ? 1u : 0u, rwErr, isWrProp ? 1u : 0u);
       native_ufs_root_step = 3;
       if (!owner->startUsbRootLayout (layout)) {
         __atomic_store_n (&gUsbRootReady, false, __ATOMIC_RELEASE);
         gUsbRootDev = NODEV;
         gUsbRootBytes = 0;
+        gUsbRootPartOffsetBytes = 0;
+        gUsbRootPartBytes = 0;
+        gUsbLogWritable = false;
         muyu_usb_cdev_close (dev);
         printf ("NativeUfs: usb-root publication failed on /dev/%s\n", bsdName);
       } else {
+        gUsbRootPartBytes = partBytes;
+        gUsbLogWritable = openedRw;
+        if (usbLog != 0 && gUsbLogWritable && gUsbRootPartBytes >= (26ULL << 30)) {
+          thread_t logThread = nullptr;
+          if (kernel_thread_start (usbLogThread, nullptr, &logThread) == KERN_SUCCESS && logThread) {
+            thread_deallocate (logThread);
+          }
+        } else if (usbLog != 0) {
+          printf ("NativeUfs: usb-log disabled (rw=%u partMiB=%llu)\n",
+                  gUsbLogWritable ? 1u : 0u, static_cast<unsigned long long> (gUsbRootPartBytes >> 20));
+        }
         found = true;
       }
     }
@@ -3639,14 +3903,237 @@ static void usbRootThread (void *arg, wait_result_t)
       return;
     }
     if (tick && tick % 20 == 0) {
-      printf ("NativeUfs: usb-root waiting (%u s, media=%u ext=%u)\n", tick / 4, totalMedia, extMedia);
+      printf ("NativeUfs: usb-root waiting (%u s, media=%u ext=%u skip=%u p1=%08x p2=%08x dev=%u vp=%08x %s)\n",
+              tick / 4, totalMedia, extMedia, skippedCount,
+              native_usb_stats[49], native_usb_stats[50], native_usb_stats[52], native_usb_stats[53], lastNote);
     }
     IOSleep (250);
   }
-  printf ("NativeUfs: usb-root timed out after 120 s (no SHNGROOT media found)\n");
+  printf ("NativeUfs: usb-root timed out after %u s (no SHNGROOT media found, last=%s)\n", maxTicks / 4u, lastNote);
+  usbRootDiagnosticFailure ("usb-root timed out", lastNote);
   owner->release ();
   thread_terminate (current_thread ());
 }
+
+namespace {
+static bool usbRootReopenLocked (int lastErr)
+{
+  printf ("NativeUfs: usb-root media lost (err=%d, p1=%08x p2=%08x dev=%u), rescanning SHNGROOT...\n",
+          lastErr, native_usb_stats[49], native_usb_stats[50], native_usb_stats[52]);
+  if (gUsbRootDev != NODEV) {
+    muyu_usb_cdev_close (gUsbRootDev);
+    gUsbRootDev = NODEV;
+  }
+  unsigned mode = 1, usbLog = 0;
+  PE_parse_boot_argn ("usb-root", &mode, sizeof (mode));
+  PE_parse_boot_argn ("usb-log", &usbLog, sizeof (usbLog));
+  uint8_t *buf = static_cast<uint8_t *> (IOMalloc (4096));
+  if (!buf) return false;
+  bool reconnected = false;
+  for (unsigned tick = 0; tick < 60 && !reconnected; ++tick) {
+    OSDictionary *matching = IOService::serviceMatching ("IOMedia");
+    OSIterator *iterator = matching ? IOService::getMatchingServices (matching) : nullptr;
+    OSSafeReleaseNULL (matching);
+    while (iterator && !reconnected) {
+      IOService *media = OSDynamicCast (IOService, iterator->getNextObject ());
+      if (!media) break;
+      OSNumber *sizeObj = OSDynamicCast (OSNumber, media->getProperty ("Size"));
+      OSNumber *majObj = OSDynamicCast (OSNumber, media->getProperty (kIOBSDMajorKey));
+      OSNumber *minObj = OSDynamicCast (OSNumber, media->getProperty (kIOBSDMinorKey));
+      OSString *bsdObj = OSDynamicCast (OSString, media->getProperty (kIOBSDNameKey));
+      if (!sizeObj || !majObj || !minObj) continue;
+      const uint64_t mediaBytes = sizeObj->unsigned64BitValue ();
+      if (mediaBytes < (1ULL << 30)) continue;
+      const dev_t dev = static_cast<dev_t> (makedev (majObj->unsigned32BitValue (), minObj->unsigned32BitValue ()));
+      bool isInternalNative = false, isUsbOrScsi = false;
+      if (IORegistryIterator *parents = IORegistryIterator::iterateOver (
+            media, gIOServicePlane, kIORegistryIterateRecursively | kIORegistryIterateParents)) {
+        while (OSObject *p = parents->getNextObject ()) {
+          const char *cls = p->getMetaClass () ? p->getMetaClass ()->getClassName () : "";
+          if (!strcmp (cls, "NativeUfsBlock") || !strcmp (cls, "NativeUfs") || !strcmp (cls, "NativeRamBlock")) {
+            isInternalNative = true;
+            break;
+          }
+          if (contains (cls, strlen (cls), "USB") || contains (cls, strlen (cls), "SCSI")) {
+            isUsbOrScsi = true;
+          }
+        }
+        parents->release ();
+      }
+      if (isInternalNative || (mode == 1 && !isUsbOrScsi)) continue;
+      bool reopenedRw = false;
+      int roErr = -1;
+      if (usbLog != 0) {
+        roErr = muyu_usb_cdev_open_rw (dev);
+        if (roErr == 0) reopenedRw = true;
+        else roErr = muyu_usb_cdev_open (dev);
+      } else {
+        roErr = muyu_usb_cdev_open (dev);
+      }
+      if (roErr != 0) continue;
+      if (muyu_usb_cdev_read (dev, 0, 4096, buf) != 0) {
+        muyu_usb_cdev_close (dev);
+        continue;
+      }
+      bool matched = false;
+      uint64_t matchOff = 0;
+      if (le32 (buf) == 0x474e4853U && le32 (buf + 4) == 0x544f4f52U) {
+        matched = true;
+        matchOff = 0;
+      } else if (memcmp (buf + 512, "EFI PART", 8) == 0) {
+        uint64_t entriesLba = 0;
+        uint32_t entryCount = 0, entrySize = 0;
+        memcpy (&entriesLba, buf + 512 + 72, sizeof (entriesLba));
+        memcpy (&entryCount, buf + 512 + 80, sizeof (entryCount));
+        memcpy (&entrySize, buf + 512 + 84, sizeof (entrySize));
+        if (entriesLba == 2 && entrySize == 128 && entryCount > 0) {
+          const unsigned n = entryCount < 24 ? entryCount : 24;
+          uint8_t *gptBuf = static_cast<uint8_t *> (IOMalloc (3072));
+          if (gptBuf) {
+            memcpy (gptBuf, buf + 1024, n * 128);
+            for (unsigned p = 0; p < n && !matched; ++p) {
+              uint64_t firstLba = 0, lastLba = 0;
+              memcpy (&firstLba, gptBuf + p * 128 + 32, sizeof (firstLba));
+              memcpy (&lastLba, gptBuf + p * 128 + 40, sizeof (lastLba));
+              if (!firstLba || lastLba <= firstLba || (firstLba & 7ULL)) continue;
+              const uint64_t sectors = lastLba - firstLba + 1;
+              if (sectors < (1ULL << 21)) continue;
+              const uint64_t offBytes = firstLba * 512ULL;
+              const uint64_t lenBytes = sectors * 512ULL;
+              if (offBytes >= mediaBytes || lenBytes > mediaBytes - offBytes) continue;
+              if (muyu_usb_cdev_read (dev, offBytes, 4096, buf) == 0 &&
+                  le32 (buf) == 0x474e4853U && le32 (buf + 4) == 0x544f4f52U) {
+                matched = true;
+                matchOff = offBytes;
+              }
+            }
+            IOFree (gptBuf, 3072);
+          }
+        }
+      }
+      if (matched) {
+        const char *bsdName = bsdObj ? bsdObj->getCStringNoCopy () : "?";
+        gUsbRootDev = dev;
+        gUsbRootBytes = mediaBytes;
+        gUsbRootPartOffsetBytes = matchOff;
+        gUsbLogWritable = reopenedRw;
+        printf ("NativeUfs: usb-root reconnected /dev/%s (off=%llu, rw=%u)\n",
+                bsdName, static_cast<unsigned long long> (matchOff), reopenedRw ? 1u : 0u);
+        reconnected = true;
+        break;
+      }
+      muyu_usb_cdev_close (dev);
+    }
+    OSSafeReleaseNULL (iterator);
+    if (!reconnected) IOSleep (250);
+  }
+  IOFree (buf, 4096);
+  return reconnected;
+}
+
+static void usbLogThread (void *, wait_result_t)
+{
+  constexpr uint64_t kLogRelOff = (24ULL << 30);
+  constexpr uint32_t kLogRingBytes = (4u << 20);
+  constexpr uint32_t kRingPages = kLogRingBytes / 4096u;
+  constexpr uint32_t kChunkBytes = 131072u;
+
+  char *chunk = static_cast<char *> (IOMalloc (kChunkBytes));
+  uint8_t *tailPage = static_cast<uint8_t *> (IOMallocZero (4096));
+  uint8_t *hdr = static_cast<uint8_t *> (IOMallocZero (4096));
+  if (!chunk || !tailPage || !hdr) {
+    if (chunk) IOFree (chunk, kChunkBytes);
+    if (tailPage) IOFree (tailPage, 4096);
+    if (hdr) IOFree (hdr, 4096);
+    thread_terminate (current_thread ());
+    return;
+  }
+
+  printf ("NativeUfs: usb-log active at +24GiB (4 MiB ring, external SSD only)\n");
+  uint32_t cursor = 0, ringPos = 0, flushes = 0, uptimeTick = 0;
+  uint64_t totalWritten = 0;
+  int inited = 0;
+  bool errPrinted = false;
+  bool initialLogged = false;
+  bool firstPass = true;
+
+  for (;;) {
+    if (!firstPass) {
+      IOSleep (1000);
+      ++uptimeTick;
+    }
+    uint32_t got = muyu_msgbuf_copy (&cursor, &inited, chunk, kChunkBytes);
+    if (!got && !firstPass) continue;
+    const bool writeEmptyHdr = firstPass && !got;
+    firstPass = false;
+
+    if (gUsbRootReadLock) IOLockLock (gUsbRootReadLock);
+    int werr = 0;
+    if (gUsbRootDev == NODEV || !gUsbLogWritable || gUsbRootPartBytes < (26ULL << 30)) {
+      if (gUsbRootReadLock) IOLockUnlock (gUsbRootReadLock);
+      continue;
+    }
+    const uint64_t hdrAbsOff = gUsbRootPartOffsetBytes + kLogRelOff;
+    const uint64_t ringBaseOff = hdrAbsOff + 4096ULL;
+    if (hdrAbsOff > gUsbRootBytes || (4096ULL + kLogRingBytes) > gUsbRootBytes - hdrAbsOff) {
+      if (gUsbRootReadLock) IOLockUnlock (gUsbRootReadLock);
+      break;
+    }
+
+    uint32_t off = 0;
+    while (off < got && !werr) {
+      uint32_t pageIdx = (ringPos / 4096u) % kRingPages;
+      uint32_t pageOff = ringPos & 4095u;
+      uint32_t take = 4096u - pageOff;
+      if (take > got - off) take = got - off;
+      memcpy (tailPage + pageOff, chunk + off, take);
+      off += take;
+      ringPos = (ringPos + take) % kLogRingBytes;
+      totalWritten += take;
+      if (((pageOff + take) == 4096u) || off == got) {
+        const uint64_t pageAbsOff = ringBaseOff + static_cast<uint64_t> (pageIdx) * 4096ULL;
+        werr = muyu_usb_cdev_write (gUsbRootDev, pageAbsOff, 4096u, tailPage);
+        if ((pageOff + take) == 4096u) bzero (tailPage, 4096);
+      }
+    }
+
+    if (!werr) {
+      if (!writeEmptyHdr) ++flushes;
+      bzero (hdr, 4096);
+      memcpy (hdr, "MUYULOG1", 8);
+      memcpy (hdr + 8, &totalWritten, 8);
+      const uint32_t cap = kLogRingBytes;
+      memcpy (hdr + 16, &cap, 4);
+      memcpy (hdr + 20, &ringPos, 4);
+      memcpy (hdr + 24, &flushes, 4);
+      memcpy (hdr + 28, &uptimeTick, 4);
+      werr = muyu_usb_cdev_write (gUsbRootDev, hdrAbsOff, 4096u, hdr);
+    }
+    if (gUsbRootReadLock) IOLockUnlock (gUsbRootReadLock);
+
+    if (!initialLogged) {
+      initialLogged = true;
+      printf ("NativeUfs: usb-log initial write err=%d got=%u off=%llu\n",
+              werr, got, static_cast<unsigned long long> (hdrAbsOff));
+    }
+
+    if (werr) {
+      if (!errPrinted) {
+        errPrinted = true;
+        printf ("NativeUfs: usb-log write err=%d (backing off 5s)\n", werr);
+      }
+      IOSleep (5000);
+    } else {
+      errPrinted = false;
+    }
+  }
+
+  IOFree (chunk, kChunkBytes);
+  IOFree (tailPage, 4096);
+  IOFree (hdr, 4096);
+  thread_terminate (current_thread ());
+}
+} // namespace
 
 bool NativeUfs::start (IOService *provider)
 {

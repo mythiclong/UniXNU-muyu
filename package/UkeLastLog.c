@@ -935,28 +935,12 @@ uke_last_log_beacon(const char *text)
 void
 uke_mark(unsigned int slot, const char *text)
 {
-	static vm_offset_t base;
-	volatile unsigned char *at;
-	unsigned i = 0;
-
-	if (slot >= 8) {
-		return;
-	}
-	if (base == 0) {
-		base = ml_io_map(UKE_MARK_BASE, 0x1000);
-		if (base == 0) {
-			return;
-		}
-	}
-	at = (volatile unsigned char *)(base + UKE_MARK_OFFSET + (vm_offset_t)slot * 0x40);
-	while ((i < 31) && (text[i] != '\0')) {
-		at[i] = (unsigned char)text[i];
-		i++;
-	}
-	while (i < 32) {
-		at[i++] = 0;
-	}
-	__asm__ volatile ("dsb sy" ::: "memory");
+	/* Disabled on 12 GB muyu: UKE_MARK_BASE (0x9FFDFD000) lies inside XNU-managed
+	 * high-bank DRAM (pai 1310201), so ml_io_map() creates a permanent Kernel CPU
+	 * mapping that triggers a pmap_recycle_page panic under memory pressure. */
+	(void)slot;
+	(void)text;
+	return;
 }
 
 /*
