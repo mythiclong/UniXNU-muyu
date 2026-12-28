@@ -6,6 +6,32 @@ and a **working** SHNGROOT and persistent 56 GiB SHNGDATA on `linux`. Booting
 the daily configuration can write Data. Never copy someone else's GPT or use
 a factory disk as a substitute for the bounded child device.
 
+## Check capacity without a device or images
+
+From the device repository, use a C++17 compiler to compare an exact
+partition length in bytes and a logical Data size in whole GiB with
+`drivers/ShengUfs/MuyuLayout.h`. Python 3.11+ runs the standalone tests.
+
+```sh
+TOOLS=tools/muyu-dualboot
+c++ -std=c++17 "$TOOLS/check-layout.cpp" -o /tmp/check-layout
+/tmp/check-layout 85900365824 56
+# Synthetic 72 GiB example for capacity planning only
+/tmp/check-layout 77309411328 48 --geometry-only
+python3 "$TOOLS/tests/test_layout.py"
+```
+
+Use the exact byte count, without rounding up to a whole GiB. The check
+includes Data metadata, the tail reserve and a strictly positive gap
+after the boot window. Exit 2 means invalid arguments. Exit 1 means the
+layout cannot fit or its sizes differ from the reference. With
+`--geometry-only`, a fitting candidate returns 0 even when it differs
+from the reference. The size mismatch is still printed.
+
+Neither mode checks the partition start, GPT identity, seed, boot firmware
+or device state. A fit alone cannot authorize a write. The existing
+packaging and update tools still expect the verified 56 GiB seed.
+
 ## Host setup and offline checks
 
 Start in the device repository. Use a macOS build shell with Xcode, Python
