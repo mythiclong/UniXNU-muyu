@@ -1,165 +1,133 @@
-# macOS-ForUke
+# macOS 27.3 on Xiaomi Pad 7 Pro (`muyu`)
 
-**UniXNU format-2 device repository for Xiaomi Pad 7 / POCO Pad X1 (`uke`, Qualcomm SM7675 / Snapdragon 7+ Gen 3, Adreno 732, 8 GiB RAM) running macOS 27.3 (`26C5035r`, profile `macos-27.3-uke`) natively via UEFI.**
+[中文](#中文) · [English](#english) · [Dual-Boot & Wireless Updater](tools/muyu-dualboot/) · [Porting Record](porting.toml)
 
 ---
 
-## Hardware-Verified Status (2026-12-20 · `exp16k-r11`)
+<a id="中文"></a>
+## 中文
 
-| Area | Status | Hardware Evidence (`bt202i`–`bt316`, `exp16k-r1`–`r11`) |
+在 **小米平板 7 Pro（`muyu` / Snapdragon 8s Gen 3 SM8635）** 上移植运行 **macOS 27.3（`26C5035r`）** 的源码仓库（基于 UniXNU，不分发系统镜像与闭源固件）。
+
+目前已经打通 **Slot B 独立冷启动 + 全无线双内核更新**（A 槽原厂 HyperOS 3 零触碰），日常上网、键鼠、触控、Wi-Fi 自动回连和电池显示都可以直接用。放出来方便同机型的朋友复现，也欢迎大家一起把剩下的高刷、MT2 触控板、12 GB 内存和声音/蓝牙补齐。
+
+### 当前真机状态（2026-12-28）
+
+测试机型：小米平板 7 Pro 12 GB（天马 `o81` 3200×2136 屏 / Adreno 735 / WCN7850 / 原装 WN8030 磁吸键盘）
+
+| 模块 | 状态 | 说明 |
 | --- | --- | --- |
-| **Native 16 KiB Kernel & 7.19 GiB RAM** | ✅ **Hardware-verified** | Native ARM64 **16 KiB** pages (`hw.pagesize=16384`, `TG0=2/TG1=1`, `T0SZ=T1SZ=17`) + 32 KiB kernel stacks (`kernel_stack_pages=2`) + dynamic memory reclaim (`hw.memsize=7,717,634,048` B / **7.19 GiB**, +2.44 GiB over 4.75 GiB) + official 8/8 macOS memory & encrypted UFS swap policy (`vm_compression_limit=163840` 2.5 GiB cap, `vm.swapin_iotier_boost=1` TIER0 demand swap-in priority, `macos-jetsam-swap-policy`) |
-| **GPU, NativeMetal V2 & End-to-End UBWC 4.0** | ✅ **Hardware-verified** | Adreno 732 (`0x43030b00`) running **`UniXNU/NativeMetal@82c2454f + PR #81 + A732`** (Metal 3 Indirect ArgBuf, `>255 B` MTLB names, `gen<8` FP16 FTZ, VFX/Weather fixes) + **SM7675 DPU 9.x `UkeDpu9Backend` end-to-end UBWC 4.0 scanout** (`hw.unixnu_dpu_ubwc_scanout=2`, `MDSS_UBWC_DEC_HW_VERSION=0x40030001`, `errs=0`, 2-pipe unified `VIG0+VIG1` anti-flash) + **SM7675 3.2 MiB GPU LLCC** (`gpu-llcc=0` opt-out) + `GopFramebuffer#18` (`protectionBits()=0`) |
-| **144 Hz VFP Display, 5-Tier HiDPI & Auto-Rotate** | ✅ **Hardware-verified** | 7-tier VFP dynamic refresh rate (`30/48/50/60/90/120/144 Hz`, zero-jitter pure VFP switching + `UkeAutoDfps`), 5-tier 2× HiDPI scaling, Display P3, kernel-native `15%–90%` backlight, real-time 3-axis accelerometer over QRTR + 4-way auto-rotation (`tools/rotationsync/uke-rotationsync.m`) |
-| **Storage (UFSHCI 4.0 MCQ)** | ✅ **3.22 GB/s read** | Native 8-queue lock-free UFSHCI 4.0 MCQ engine (`drivers/ShengUfs/UfsMcq.h`, `gear=5/5 lanes=2/2 ver=0x400 mcq=1 wb=1/6144`) + `ShengUfs#21` 16 KiB `PAGE_SIZE` verification alignment: `SEQ 1M QD=24` read **3215.5 MB/s**, `QD=16` write **2845.7 MB/s**, 4K random read **80,298 IOPS** |
-| **CPU / L3 / GPU Adaptive Scheduling** | ✅ **Hardware-verified** | SM7675 big.LITTLE AMP dynamic recommended cores (`sched_perfcontrol_update_recommended_cores`) + EPSS dynamic L3 scaling (`kern.unixnu_cpu_sched`) + Adreno 732 9-step DCVS (`500↔950 MHz`), 4/16 ms event wake & `tsens1` 90–95°C thermal cap (`kern.unixnu_gpu_dcvs`) |
-| **Low-Latency Audio & Mic** | ✅ **Hardware-verified** | 4×FS19xx quad speakers (`LPAIF_VA` 4ch TDM) + WCD939x SoundWire built-in mic (`Transport: Built-in`, `48 kHz`), `UkeAudioProbe` low-latency tuning (`~30 ms`) |
-| **Wi-Fi, AWDL (`awdl0`) & BT** | ✅ **Hardware-verified** | WCN6750 (`ath11k` AHB) with **WB-IS cached-coherent DMA** (`err=0`, 32 MiB SSH **18.3–21.9 MB/s**) + `awdl0` (`status: active`, `wifip2pd`/`sharingd` live, opt-out `awdl=0`) + `QcaBluetooth` (3 Mbaud continuous BT audio) |
-| **Keyboard Cover & 120 Hz Trackpad** | ✅ **Hardware-verified** | `nanosic,803` / `WN8030` + stock QTEE `devauth` TA (`__UNIXNU_RO,__firmware`, zero 60 s disconnects) + `UkeMagicTrackpad` direct to native `AppleMultitouchDriver` (`120.0 Hz` VSync-aligned) |
-| **Sleep, Clean Reboot & Shutdown** | ✅ **Hardware-verified** | True deep sleep (`CPU 1->0`), magnetic hall-sensor lid sleep/wake with zero artifacts, automatic Wi-Fi resume, clean reboot & unplugged power-off |
-| **GUI Auth & SEP (`MinimalAppleACM` / `MinimalAppleSEP`)** | ✅ **Hardware-verified** | Fail-Closed `MinimalAppleACM` (`acm=3`, 300 s monotonic TTL) + `MinimalAppleSEP` (`sep=3`, read-only `QTEE + UFS RPMB backend=3`, `AppleKeyStore` `sel=17/31/35/42/142`) + `tools/sep/uke_sep_tool.c` & `com.uke.sep-sync.plist` |
-| **Gunyah EL2 Virtualization (16K Host → 4K Linux)** | ✅ **Hardware-verified** | `UkeGunyahService` ABI v2 (`gunyah-probe=1`, `MEM_APPEND` up to 512 MiB RAM, up to 16 MiB `MEM_SHARE` DMA pool, multi-vCPU up to 4 cores, Gunyah Doorbell IRQ `0xc6008012`) + `tools/gunyah/uke-vmm.c`: boots 2-vCPU SMP ARM64 Alpine Linux 6.12 + `fastfetch` inside macOS Terminal with zero-leak teardown (`mask=0x0`) |
+| **独立双系统与冷启动** | ✅ 可用 | `boot_b` 刷入 1.95 MiB 纯 UEFI 镜像即可脱机冷启；音量键上下选条目，电源键确认；A 槽 HyperOS 完好不动 |
+| **无线双内核更新** | ✅ 可用 | 在 80 GiB `linux` 分区内隔离出 512 MiB `MUYUBOOT` FAT32 窗口，Wi-Fi 推送内核并保留 Current / Previous 双项回退 |
+| **WCN7850 Wi-Fi** | ✅ 可用 | 5 GHz 连接、DHCP、SSH 稳定，开机和息屏唤醒后均可自动回连 |
+| **原装 WN8030 键盘 & 电池** | ✅ 可用 | 接入本机 QTEE `devauth` 后彻底解决 2 分钟断连；唤醒即用；电池充放电状态实时更新 |
+| **触屏 & 触控板** | ⚠️ 部分可用 | 原生触屏正常；触控板在指针模式（`uke-mt2=0`）下单击、拖拽、常规双指/三指可用，但暂不支持双指右划关通知、原生压感和键盘按键亮屏 |
+| **显示 & GPU 加速** | ⚠️ 部分可用 | 3200×2136 原生分辨率 + Metal 加速可用，已修复 GPU 中断转发与 DCVS 提频，日常明显顺畅不少；但连续滚动仍有偶发卡顿，`ubwc=0` 压缩直出尚未命中 |
+| **内存 & 浏览器** | ⚠️ 部分可用 | 当前可见 6 GiB 内存；开启 `vm-align-16k=1` 后 Chromium/Edge 可在 4K 页内核上原生打开网页；Safari 的 AppCryptex 自动挂载仍待收尾 |
+| **四扬声器 & 蓝牙** | 🚧 待开发 | AW88261 音频与 WCN7850 蓝牙尚未点亮 |
+
+### 主要改动与亮点
+
+- **摆脱 Fastboot 的无线刷内核链路**：`uefi-uke` 里新增了只读 SM8635 UFS 驱动（`UkeUfsDxe`）和 SPMI 物理按键驱动（`KeypadDeviceLib`），XNU 侧 `NativeUfs` 暴露严格限界的 512 MiB `MUYUBOOT` 可写块设备。改完内核在 Mac 上一行 `push-kernel-wifi.sh` + 平板 `sudo reboot` 就能换新内核，挂了按音量减选上一版直接回退。
+- **Wi-Fi 自动回连修复**：修掉了定向扫描完成时序、用户态 32→64 频点截断，以及 `WifiNet.cpp` 把 24 MHz tick 直接当纳秒导致 CoreWiFi 误判扫描结果过期一百多秒的 Bug。
+- **原装键盘稳定性与触控板**：动态查 `cmd-db` 电压地址、补齐 QTEE `devauth` 防护与唤醒恢复、修正 MT2 `0x7F` 长度头并打磨了 `uke-mt2=0` 点击与拖拽。
+- **GPU 流畅度修复**：补上了 `GpuPowerProbe` 缺失的 `native_adreno_gpu_interrupt()` 转发（之前每帧等 12 ms 兜底超时）与 10 万次中断永久关闭 Bug，修了 Fence Watch 竞态并加上显示负载 DCVS 提频和 `kern.unixnu_display` 诊断指标。
+- **Chromium/Edge 4K 页崩溃**：定位到 V8 `freeze_flags_after_init` 的 16 KiB 对齐断言（`SIGTRAP`），开启内核内建 `vm-align-16k=1` 后免参数原生运行。
+
+### 欢迎一起探路（Help Wanted）
+
+目前几个最值得攻克的方向，线索都已经整理好了，欢迎直接提 PR 或开 Issue 交流：
+
+1. **冲真 60~120 帧（`ubwc=0` 与 `timeout_pending`）**：目前中断唤醒基本无漏报，剩余长帧集中在 GPU 渲染端本身。可以从 `kern.unixnu_display` / `kern.unixnu_dpu9_ubwc_diag` 入手，排查 3200×2136 为何没有命中 UBWC 压缩直出。
+2. **原生 MT2 触控板手势**：`KeyboardCover.cpp` 里的 `0x7F` 长度头 Bug 已修，但无压感执行器下的 Force Touch 点击和双指右划关通知还需要进一步调试。
+3. **12 GB 内存解锁**：当前 `board.toml` 固定配了 6 GiB（`owned_memory_size = "0x180000000"`），实机拉出 EFI 内存表并核对 DMA/保留区后可以逐步往上扩（详见 [docs/muyu-pass2.md](docs/muyu-pass2.md)）。
+4. **AW88261 四扬声器音频 & WCN7850 蓝牙**：需要对照原厂设备树补齐 ADSP 路由/功放复位与蓝牙上电/HCI 链路。
+5. **Safari AppCryptex 自动挂载**：目前 `AppCryptex` 会挂在 `/Volumes/AppCryptex` 而不是 `/System/Volumes/Preboot/Cryptexes/App`，需要理顺启动期挂载与服务时序。
 
 ---
 
-## 1. Post-Install Setup & Troubleshooting (必看配置与常见问题)
+<a id="english"></a>
+## English
 
-### 1.1 Changing Login Password / Fixing `AKS Code: 0xe00002c7` (修改密码失败解决)
+Source-level **macOS 27.3 (`26C5035r`)** port for the **Xiaomi Pad 7 Pro (`muyu`, Snapdragon 8s Gen 3 / SM8635)** built on UniXNU. No Apple OS images or proprietary firmware are distributed here.
 
-On macOS 27.3, a freshly provisioned admin user (e.g. `unixnu`) has no SecureToken yet. When changing the password via **System Settings** or CLI `passwd`, `opendirectoryd` attempts to create the system's first SecureToken / LocalPolicy AKS verifier, which fails with `AKS Code: e00002c7 (kIOReturnUnsupported)` (`ODErrorCredentialsOperationFailed`).
+Standalone **Slot B cold boot + wireless dual-kernel updates** are now working without touching Slot A HyperOS 3. Sharing this repository so anyone with the same tablet can reproduce the setup and help push the remaining hardware features forward.
 
-**Fix (run once on the tablet):**
+### Hardware Status (2026-12-28)
 
-```sh
-# Disable SecureToken auto-enrollment for the local user so OpenDirectory updates ShadowHash directly
-sudo dscl . -append /Users/unixnu AuthenticationAuthority ";DisabledTags;SecureToken"
-```
+Tested on Xiaomi Pad 7 Pro 12 GB (Tianma `o81` 3200×2136 panel / Adreno 735 / WCN7850 / WN8030 magnetic keyboard):
 
-After running this command, both **System Settings → Change Password** and CLI `passwd` work normally.
-
-### 1.2 Enabling `MinimalAppleACM` + `MinimalAppleSEP` & Password Auto-Sync (`acm=3 sep=3`)
-
-If you boot with `acm=3 sep=3` (for GUI authorization prompts, Passwords app unlock, and `MinimalAppleSEP` keybag 3 verification), also install `uke-sep-tool` and `com.uke.sep-sync` so password changes automatically sync the `SALTED-SHA512-PBKDF2` verifier into `MinimalAppleSEP` within ~45 ms:
-
-```sh
-# Compile & ad-hoc sign on the tablet:
-clang -O2 -Wall -Wextra \
-  -Ipackage/minimal-applesep \
-  -framework IOKit -framework CoreFoundation \
-  tools/sep/uke_sep_tool.c -o /usr/local/bin/uke-sep-tool
-sudo codesign -s - -f /usr/local/bin/uke-sep-tool
-
-# Install auto-sync LaunchDaemon (watches /var/db/dslocal/nodes/Default/users)
-sudo cp tools/sep/com.uke.sep-sync.plist /Library/LaunchDaemons/
-sudo chown root:wheel /Library/LaunchDaemons/com.uke.sep-sync.plist
-sudo chmod 644 /Library/LaunchDaemons/com.uke.sep-sync.plist
-sudo launchctl bootstrap system /Library/LaunchDaemons/com.uke.sep-sync.plist
-
-# Verify status
-sudo /usr/local/bin/uke-sep-tool status
-```
-
-### 1.3 4-Way Auto-Rotation Daemon (`uke-rotationsync`)
-
-```sh
-clang -O2 -fobjc-arc -framework Foundation -framework IOKit -framework CoreGraphics \
-  tools/rotationsync/uke-rotationsync.m -o /usr/local/bin/uke-rotationsync
-sudo codesign -s - -f /usr/local/bin/uke-rotationsync
-```
-
-### 1.4 Running 4 KiB ARM64 Linux inside macOS via Gunyah EL2 (`uke-vmm`)
-
-Boot with `gunyah-probe=1` (reserves a 64 MiB contiguous physical pool at early boot; override with `gunyah-pool-mb=<N>` or disable with `gunyah-pool-mb=0`):
-
-```sh
-# Compile uke-vmm on the tablet
-clang -O2 -Wall -Wextra -pthread -framework IOKit -framework CoreFoundation \
-  -Ipackage tools/gunyah/uke-vmm.c -o /usr/local/bin/uke-vmm
-sudo codesign -s - -f /usr/local/bin/uke-vmm
-
-# Self-test & boot 2-vCPU Alpine Linux
-/usr/local/bin/uke-vmm info
-/usr/local/bin/uke-vmm selftest
-/usr/local/bin/uke-vmm linux /Users/Shared/linux/Image \
-  --initrd /Users/Shared/linux/initramfs.cpio.gz \
-  --mem-mb 64 --cpus 2
-# Exit Linux: run `poweroff -f` or press Ctrl-A then X
-```
-
-### 1.5 Live Kernel Diagnostics (`sysctl`)
-
-```sh
-sysctl hw.pagesize hw.memsize \
-       hw.unixnu_dpu_ubwc_scanout kern.unixnu_dpu9_ubwc_diag \
-       kern.unixnu_gpu_dcvs kern.unixnu_cpu_sched \
-       vm.swapusage vm.swapin_iotier_boost vm.swapin_iotier_grants
-```
-
----
-
-## 2. Repository Architecture
-
-This repository is the **device** layer for `uke` in the UniXNU format-2 layout (`schema_version = 2`):
-
-- `board.toml`: OS profile (`macos-27.3-uke`), component selection, dynamic memory window / outside-memory exclusion map, payload & ADT configuration, kernel boot arguments.
-- `feeds.toml`: Pinned upstream / local module revisions (`IOStorageFamily`, `sm7675`, `GopFramebuffer`, `AdrenoMetal`, `Adreno740`, `ShengUfs`, `Ath12kWifi`, `QcaBluetooth`, `QcomDwc3`, etc.).
-- `dts/uke.dts`: SM7675 / `uke` device tree (`dram_base = 0x80000000`, `dram_size = 0x80000000` for full low+high bank outside-memory adoption).
-- `package/`: board-side kernel probes & drivers (`UkeDpu9Backend.cpp`, `UkeDpu9Sysctl.c`, `UkeGunyah{Abi.h,Probe.cpp,Service.cpp}`, `UkeAudioProbe.cpp`, `GpuPowerProbe.cpp`, `GpuLlcc.h`, `CpuFreqProbe.cpp`, `WifiAth11k.cpp`, `WifiAwdl.{cpp,h}`, `KeyboardCover.cpp`, `AppleARMBacklight.cpp`, `UkeSleep.cpp`, `minimal-appleacm/`, `minimal-applesep/`, etc.).
-- `drivers/`: board-side driver trees (`Adreno740`, `GopFramebuffer`, `ShengUfs`, `ArmCpu`, `Ath12kWifi`, `NativeNovatekTouch`, `QcaBluetooth`, `QcomDwc3`, `QcomIris`, etc.).
-- `patches/exp-16k/`: 16 KiB kernel & macOS memory/swap/codesign patch set (`macos-swapin-io-priority.patch`, `macos-jetsam-swap-policy.patch`, `cshash-timebase-fixup-revalidation.patch`, `aksstate-pr4-code.patch`).
-- `tools/`: macOS userland utilities (`tools/sep/`, `tools/rotationsync/`, `tools/gunyah/`).
-- `scripts/` & `.github/workflows/`: Linux cross-build & GitHub Actions macOS CI workflows (`.github/patches/a732-pr81-on-82c2454f.patch`).
-
-### Related Repositories
-
-| Layer | Repository | Branch / Role |
+| Area | Status | Notes |
 | --- | --- | --- |
-| **Core** | [`TongHuaQWQ/UniXNU-upstream`](https://github.com/TongHuaQWQ/UniXNU-upstream) (fork of [`UniXNU/UniXNU`](https://github.com/UniXNU/UniXNU)) | Upstream alignment & PR branches |
-| **Device** | [`TongHuaQWQ/macOS-ForUke`](https://github.com/TongHuaQWQ/macOS-ForUke) (this repo) | `main` — `uke` board config, DTS, drivers, probes & userland tools |
-| **Bootloader** | [`TongHuaQWQ/DarwinBoot`](https://github.com/TongHuaQWQ/DarwinBoot) (fork of [`UniXNU/DarwinBoot`](https://github.com/UniXNU/DarwinBoot)) | `r16-uke` — `DarwinBoot@59fcf5d` + `.lzma` loader + 32 MiB 16K alignment |
-| **SoC** | [`Allenwdk/UniXNU-sm7675-common`](https://github.com/Allenwdk/UniXNU-sm7675-common) | SM7675 shared SoC platform layer |
-| **UEFI** | [`Allenwdk/uefi-uke`](https://github.com/Allenwdk/uefi-uke) (Mu-Silicium fork) | `uke` UEFI firmware (`SILICIUM_UEFI.fd`) |
-| **Community Drivers** | [`TongHuaQWQ/MinimalAppleACM`](https://github.com/TongHuaQWQ/MinimalAppleACM) · [`TongHuaQWQ/MinimalAppleSEP`](https://github.com/TongHuaQWQ/MinimalAppleSEP) | Standalone `MinimalAppleACM` & `MinimalAppleSEP` (`QTEE + UFS RPMB`) |
+| **Dual-Boot & Cold Boot** | ✅ Working | Standalone 1.95 MiB UEFI image in `boot_b`; Vol± / Power menu navigation; Slot A HyperOS untouched |
+| **Wireless Kernel Updates** | ✅ Working | Bounded 512 MiB FAT32 `MUYUBOOT` window inside the 80 GiB `linux` partition with Current / Previous rollback |
+| **WCN7850 Wi-Fi** | ✅ Working | 5 GHz data, DHCP, SSH; auto-joins on both cold boot and sleep/wake |
+| **WN8030 Keyboard & Battery** | ✅ Working | QTEE `devauth` fixes the 2-minute disconnect; resumes after wake; real-time battery status via `0x50` push |
+| **Touch & Touchpad** | ⚠️ Partial | Native touchscreen works; touchpad pointer mode (`uke-mt2=0`) handles clicks, drags and 2/3-finger gestures, but 2-finger notification swipe, Force Touch and key-to-wake still need work |
+| **Display & GPU** | ⚠️ Partial | Native 3200×2136 Metal desktop with GPU IRQ forwarding, fence-watch race fix and DCVS boost; occasional scroll stutter remains (`ubwc=0`) |
+| **RAM & Browsers** | ⚠️ Partial | 6 GiB visible on the 12 GB SKU; `vm-align-16k=1` lets Chromium/Edge run natively on the 4 KiB kernel; Safari AppCryptex startup still needs work |
+| **Speakers & Bluetooth** | 🚧 Help Wanted | AW88261 quad speakers and WCN7850 Bluetooth not yet brought up |
+
+### What's New in This Port
+
+- **Wireless Dual-Kernel Workflow**: Added a read-only SM8635 UEFI UFS driver (`UkeUfsDxe`) and SPMI keypad driver (`KeypadDeviceLib`) in `uefi-uke`, plus a strictly clamped 512 MiB `MUYUBOOT` writable block device in `NativeUfs.cpp`. Update kernels over Wi-Fi with `tools/muyu-dualboot/push-kernel-wifi.sh` + `sudo reboot`, with manual rollback to the previous known-good kernel via Vol−/Power.
+- **Wi-Fi Auto-Join**: Fixed queued scan completion order, bumped userspace supplicant frequency limit from 32 to 64, and fixed `WifiNet.cpp` writing raw 24 MHz ticks instead of nanoseconds into scan timestamps (which made CoreWiFi discard fresh APs as >140s stale).
+- **Keyboard & Touchpad**: Dynamic `cmd-db` regulator lookup, QTEE `devauth` image guard, wake recovery, MT2 `0x7F` length-prefix fix, and polished `uke-mt2=0` pointer click/drag/scroll handling.
+- **GPU & Frame Pacing**: Wired missing `native_adreno_gpu_interrupt()` forwarding in `GpuPowerProbe.cpp` (eliminating 12 ms fallback stalls), replaced the 100k lifetime IRQ kill-switch with per-second storm protection, fixed fence-watch races, added display-demand DCVS boost, and exposed `kern.unixnu_display`.
+- **Chromium / Edge on 4K Pages**: Diagnosed V8 `freeze_flags_after_init` 16 KiB alignment trap (`SIGTRAP`); enabling `vm-align-16k=1` lets Edge run natively without flags.
+
+### Help Wanted
+
+1. **Higher FPS (`ubwc=0` & `timeout_pending`)**: Remaining scroll stutters are on the GPU producer side (`timeout_ready` is near zero). Investigate why 3200×2136 surfaces stay linear instead of UBWC-compressed via `kern.unixnu_display` and `kern.unixnu_dpu9_ubwc_diag`.
+2. **Native MT2 Trackpad**: `0x7F` feature framing is fixed in `KeyboardCover.cpp`, but Force Touch click without an actuator and 2-finger notification dismissal still need tuning.
+3. **>6 GiB RAM**: `board.toml` currently pins `owned_memory_size = "0x180000000"` (6 GiB). Audit the live EFI memory map and DMA reachability before expanding (see [docs/muyu-pass2.md](docs/muyu-pass2.md)).
+4. **AW88261 Audio & WCN7850 Bluetooth**: Bring up quad-speaker ADSP/amp routing and Bluetooth HCI/coexistence.
+5. **Safari AppCryptex**: Wire automatic mounting of `AppCryptex` to `/System/Volumes/Preboot/Cryptexes/App` at boot.
 
 ---
 
-## 3. Build & Flash Overview
+<a id="build"></a>
+## Companion Repos & Build · 配套仓库与构建
+
+Place the three companion repositories side-by-side in one workspace:
+
+| Directory | Repository | Branch | Role |
+| --- | --- | --- | --- |
+| `UniXNU-uke` | [yym108/UniXNU-muyu](https://github.com/yym108/UniXNU-muyu) | `muyu-local` | Board config, drivers, boot args & [wireless updater](tools/muyu-dualboot/) |
+| `uefi-uke` | [yym108/uefi-uke](https://github.com/yym108/uefi-uke) | `muyu-slotb-boot` | BootShim, SPMI physical buttons (`KeypadDeviceLib`) & read-only UFS (`UkeUfsDxe`) |
+| `UniXNU` | [yym108/UniXNU](https://github.com/yym108/UniXNU) | `muyu-local` | Kernel build/prelink (`Xcode 27` `ld_prime` fixes), 56 GiB Data seed & `MuyuBoot` config discovery |
+
+### Host Requirements (macOS)
+
+Xcode, Python 3.12, LLVM/LLD, `dtc`, `mtools`, plus your own extracted `26C5035r` IPSW (`Mac17,11`), stock `muyu.dtb`, and device firmware (GPU, Tianma `o81` touch, WN8030 MCU & QTEE `devauth`, WCN7850 Wi-Fi). See [docs/MACOS-BUILD.md](docs/MACOS-BUILD.md) for host toolchain setup and [tools/muyu-dualboot/README.md](tools/muyu-dualboot/README.md) for the dual-boot & wireless update runbook.
 
 ```sh
-# 1. Build prelinked kernel, payload & vendor_boot
-./unixnu build prelink -D ../macOS-ForUke
-./unixnu build payload -D ../macOS-ForUke --kernel <kernel.macho> \
-    --owner-trust-cache <trustcache> --data-ramdisk <data-ramdisk.img> \
-    --gpu-addon <gpuaddon> --unique-chip-id <HEX>
-./unixnu vendor_boot -D ../macOS-ForUke --stock <stock-vendor_boot_a.img> \
-    --ramdisk <payload.img> -o vendor_boot_round-<tag>.img
+# 1. Bootstrap & full kernel build (from UniXNU/)
+cd UniXNU
+./unixnu defconfig bootstrap_defconfig -D ../UniXNU-uke
+./unixnu build kernel --skip-prelink -D ../UniXNU-uke
+./unixnu defconfig muyu-macos_defconfig -D ../UniXNU-uke
+./unixnu tree -D ../UniXNU-uke
+# Stage bootstrap kernel.macho/kernel.json candidates & extracted firmware into tree/.cache/firmware/
+./unixnu build kernel -D ../UniXNU-uke
+./unixnu build firmware -D ../UniXNU-uke --uefi ../uefi-uke
 
-# 2. Flash paired images (do NOT erase userdata unless rebuilding root/Data)
-fastboot --set-active=a
-fastboot flash boot_a        boot-round-<tag>.img
-fastboot flash vendor_boot_a vendor_boot_round-<tag>.img
-fastboot reboot
+# 2. Pack payload & run host tests
+export UNIXNU_KERNELCACHE=/path/to/kernelcache.decompressed
+./unixnu payload -D ../UniXNU-uke \
+  --owner-trust-cache /path/to/owner-trust-wifi.bundle \
+  --data-ramdisk /path/to/data-56g.dbr \
+  --gpu-addon /path/to/gpuaddon-macos27-wifi.bin \
+  --unique-chip-id 0x12345678
+python3 ../UniXNU-uke/tools/muyu-dualboot/tests/run.py
 ```
 
-To restore stock Android / TWRP:
-
-```sh
-fastboot flash boot_a        stock-boot_a.img
-fastboot flash vendor_boot_a stock-vendor_boot_a.img
-fastboot reboot
-```
+> **Safety reminder:** Always back up both boot slots and your data before touching partitions. `MUYUBOOT` starts at **+20 GiB inside the `linux` partition** (not disk offset 20 GiB) — verify your exact partition layout first and never format the parent disk.
 
 ---
 
-## 4. Known Gaps & Roadmap
+## Legal, Credits & License · 声明、致谢与许可
 
-1. **Gunyah EL2 `virtio-blk` / `virtio-net`**: ABI v2 (`MEM_APPEND`, 16 MiB `MEM_SHARE`, 2-vCPU SMP, Doorbell SPI 16) is hardware-verified; next step is bundling Alpine `virtio_mmio.ko`/`virtio_blk.ko`/`ext4.ko` into `initramfs` for persistent `/dev/vda` rootfs and adding `virtio-net`.
-2. **AirDrop OTA verification**: `awdl0` is active with live PSF/MIF/Service TLV TX; verify end-to-end file transfer with an iPhone/Mac.
-3. **Native Vulkan WSI research**: Evaluating native Mesa Turnip Darwin WSI vs. `MoltenVK 1.4.2 → NativeAdrenoMetalV2` for Vulkan workloads.
-4. **Upstream PRs**: Continuing to upstream `uke` improvements to `Allenwdk/UniXNU-uke` and `UniXNU`.
-
----
-
-## 5. Compliance & Disclaimer
-
-This repository follows [UniXNU](https://github.com/UniXNU/UniXNU) open-source compliance rules and **never distributes proprietary Apple or Qualcomm binaries** (IPSW, KDK, trust cache, Data seed, vendor firmware, or device backups).
+- **No proprietary binaries**: This repository contains source code and tooling only — no Apple OS/IPSW files and no Xiaomi/Qualcomm firmware blobs. Extract them from your own device and IPSW.
+- **Credits**: Huge thanks to [SuRanHF/UniXNU-muyu](https://github.com/SuRanHF/UniXNU-muyu), [TongHuaQWQ/UniXNU](https://github.com/TongHuaQWQ/UniXNU), [Allenwdk/uefi-uke](https://github.com/Allenwdk/uefi-uke), and the UniXNU community.
+- **License**: [BSD-2-Clause-Patent](LICENSE) (individual upstream components retain their own licenses).
