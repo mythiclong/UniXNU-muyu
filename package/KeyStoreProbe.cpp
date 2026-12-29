@@ -247,8 +247,9 @@ void native_aks_call(uint32_t selector, int32_t result) {
 }
 static void native_keyevents_probe(void) {
     unsigned enabled = 0, original = 0;
-    if (!PE_parse_boot_argn("offline-key-events", &enabled, sizeof(enabled)) || enabled != 1 ||
-        native_keyevents_stage) return;
+    if (!PE_parse_boot_argn("offline-key-events", &enabled, sizeof(enabled)))
+        enabled = native_aks_state_enabled();
+    if (enabled != 1 || native_keyevents_stage) return;
     native_keyevents_stage = 1;
     PE_parse_boot_argn("offline-keystore", &original, sizeof(original));
     native_keyevents_status = kIOReturnNotPermitted;
