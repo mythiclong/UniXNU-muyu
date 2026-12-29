@@ -135,15 +135,15 @@ extern "C" void sheng_audio_service_start(void) {
     ShengAudio *audio = OSTypeAlloc(ShengAudio);
     if (!audio || !audio->init() || !audio->attach(IOService::getPlatform())) {
         if (audio) audio->release();
-        native_audio_service[0] = -1;
+        __atomic_store_n(&native_audio_service[0], -1, __ATOMIC_RELEASE);
         return;
     }
     if (!audio->start(IOService::getPlatform()) || !audio->startAudio()) {
-        native_audio_service[0] = -2;
+        __atomic_store_n(&native_audio_service[0], -2, __ATOMIC_RELEASE);
         audio->detach(IOService::getPlatform());
         audio->release();
         return;
     }
-    native_audio_service[0] = 1;
+    __atomic_store_n(&native_audio_service[0], 1, __ATOMIC_RELEASE);
     audio->release();   // the platform's attachment keeps it
 }

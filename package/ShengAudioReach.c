@@ -335,6 +335,18 @@ uint32_t ar_prm_vote(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t to
     return finish(&w);
 }
 
+int ar_matches(const ArAnswer *a, uint32_t token, uint32_t opcode)
+{
+    if (a->token != token) return 0;
+    if (a->opcode == GPR_OP_BASIC_RESULT) {
+        // A successful basic result cannot supply a map handle.
+        return a->result_opcode == opcode && (opcode != AR_OP_MEM_MAP || a->status != 0);
+    }
+    return (opcode == AR_OP_MEM_MAP && a->opcode == AR_OP_MEM_MAP_DONE) ||
+           (opcode == AR_OP_PRM_REQUEST && a->opcode == AR_OP_PRM_REQUEST_DONE) ||
+           (opcode == AR_OP_PRM_RELEASE && a->opcode == AR_OP_PRM_RELEASE_DONE);
+}
+
 int ar_parse(const uint8_t *in, uint32_t length, ArAnswer *a)
 {
     GprPacket p;

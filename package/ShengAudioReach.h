@@ -86,6 +86,7 @@ uint32_t ar_read(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
 #define AR_OP_PRM_RELEASE_DONE 0x02001003u
 #define AR_CLK_TX_CORE_MCLK 0x30cu   /* PRM clock ids, not the device tree indices (57 was refused) */
 #define AR_CLK_VA_CORE_MCLK 0x307u
+#define AR_CLK_VA_QAIF_IF0_IBIT 0x550u
 #define AR_HW_MACRO 1u
 #define AR_HW_DCODEC 2u
 uint32_t ar_prm_clock(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t clock_id, uint32_t hz);
@@ -101,6 +102,8 @@ typedef struct {
     uint32_t data_bytes, offset;     /* read done: bytes filled, starting offset bytes into the buffer */
 } ArAnswer;
 enum {ArUnknown = 0, ArBasicResult = 1, ArMapped = 2, ArWriteDone = 3, ArReadDone = 4, ArFrameworkState = 5, ArPrmDone = 6, ArBad = -1};
+/* Only a matching reply may complete a synchronous request. */
+int ar_matches(const ArAnswer *a, uint32_t token, uint32_t opcode);
 int ar_parse(const uint8_t *in, uint32_t length, ArAnswer *a);
 
 

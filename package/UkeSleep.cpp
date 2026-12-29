@@ -22,6 +22,7 @@ extern "C" void uke_sleep_backlight(unsigned message);
 extern "C" void uke_backlight_power_blank(void) __attribute__((weak_import));
 extern "C" void uke_backlight_power_unblank(void) __attribute__((weak_import));
 extern "C" void uke_backlight_lid(bool closed) __attribute__((weak_import));
+extern "C" void muyu_audio_suspend(bool) __attribute__((weak_import));
 extern "C" void uke_sleep_keyboard(unsigned message) __attribute__((weak_import));
 extern "C" bool uke_keyboard_lid_closed(void) __attribute__((weak_import));
 extern "C" bool uke_keyboard_lid_opened(void) __attribute__((weak_import));
@@ -193,6 +194,15 @@ IOReturn capabilityChange(void *, void *, UInt32 message, IOService *, void *mes
     return kIOReturnSuccess;
 }
 
+// Audio must quiesce even when platform-sleep=0 or the wake buttons are absent.
+IOReturn audioSleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_t) {
+    if (message == kIOMessageSystemWillSleep || message == kIOMessageSystemWillPowerOff ||
+        message == kIOMessageSystemWillRestart) muyu_audio_suspend(true);
+    if (message == kIOMessageSystemWillNotSleep || message == kIOMessageSystemHasPoweredOn)
+        muyu_audio_suspend(false);
+    return kIOReturnSuccess;
+}
+
 IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_t) {
     if (uke_sleep_keyboard) uke_sleep_keyboard(message);
     switch (message) {
@@ -278,6 +288,11 @@ void install(void *, wait_result_t) {
           result, uke_buttons_sleep_armed());
 }
 } // namespace
+
+extern "C" bool uke_register_audio_sleep(void) {
+    return muyu_audio_suspend && IOService::getPMRootDomain() &&
+           registerSleepWakeInterest(audioSleepWake, nullptr, nullptr);
+}
 
 extern "C" bool uke_platform_sleep_ready(void) {
     return __atomic_load_n(&gRegistered, __ATOMIC_ACQUIRE) && uke_buttons_sleep_armed();

@@ -43,7 +43,7 @@ enum Stage {
     StStarted = 10, StReady = 11, StGlink = 12, StChannel = 13,
 };
 constexpr uint64_t kSmem = 0x81d00000, kSmemSize = 0x200000, kMutex = 0x1f40000 + 3 * 0x1000, kAoss = 0xc300000;
-constexpr uint64_t kRscDrv = 0x17a20000, kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;
+constexpr uint64_t kRscDrv = 0x17a20000, kCmdDb = 0x81c60000, kCmdDbSize = 0xc000; // Same cliffs-safe read limit as WcnPower.
 constexpr uint64_t kAdspBase = 0x9d400000, kAdspSize = 0x4500000, kDtbBase = 0xa1900000, kDtbSize = 0x80000;
 constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423;
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
@@ -62,13 +62,13 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits cache = kIO
 void unmap(Window &w) {if (w.map) w.map->release(); w = {};}
 uint32_t rd(const Window &w, uint64_t at) {return *reinterpret_cast<volatile uint32_t *>(w.va + at);}
 void fail(int step, int error) {
-    native_adsp_stats[1] = error;
-    native_adsp_stats[0] = -step;
+    __atomic_store_n(&native_adsp_stats[1], error, __ATOMIC_RELEASE);
+    __atomic_store_n(&native_adsp_stats[0], -step, __ATOMIC_RELEASE);
     printf("UKE ADSP: failed stage=%d error=%d scm=%d/%d %s\n", step, error,
            native_adsp_stats[13], native_adsp_stats[14], native_adsp_text);
 }
 void stage(int value) {
-    native_adsp_stats[0] = value;
+    __atomic_store_n(&native_adsp_stats[0], value, __ATOMIC_RELEASE);
     printf("UKE ADSP: stage=%d slave=%x items=%x\n", value,
            (unsigned)native_adsp_stats[3], (unsigned)native_adsp_stats[4]);
 }

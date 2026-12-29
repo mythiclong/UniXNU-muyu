@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Stage-two Uke (SM7675) 4x FS19xx speaker playback + ShengAudio service.
+/* Uke (SM7675) FS19xx playback or muyu (SM8635) AW88261 playback.
  * Drives TDM-LPAIF_VA-RX-PRIMARY (4x32-bit slots @ 48 kHz, 4 ch S16_LE) via
- * AudioReach APM and configures four FS19xx smart amplifiers on QUP1 SE3 I2C. */
+ * AudioReach APM and configures four smart amplifiers on QUP1 SE3 I2C. */
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -20,14 +20,25 @@
 #include "GeniI2c.h"
 #include "QcomRpmh.h"
 #include "UkeFs19xxPreset.h"
+#include "UkeAudioDiag.h"
+#ifdef MUYU_AW88261
+#include "MuyuAw88261.h"
+#include "WcnPower.h"
+constexpr bool kMuyu = true;
+#else
+constexpr bool kMuyu = false;
+#endif
 
 extern "C" {
 extern kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
 volatile int32_t native_audio_probe_stats[8];
+UkeAudioDiag native_audio_diag;
 volatile int32_t native_mic_stats[16];
 volatile int32_t native_mic_capture[8];
 void native_audio_service_static_init(void) __asm__("__GLOBAL__sub_I_ShengAudioService.cpp");
 void sheng_audio_service_start(void);
+extern volatile int32_t native_audio_service[8];
+bool uke_register_audio_sleep(void);
 extern kmod_info_t g_kernel_kmod_info;
 }
 
@@ -92,10 +103,16 @@ struct UkeAudio {
     int16_t *out = nullptr;
     int16_t *in = nullptr;
     uint32_t want = 0;
+    IOLock *requests = nullptr;
+    bool suspended = false;
+    uint32_t active = 0, dmaToken = 0;
     bool running = false, tone = false, ready = false, unmuted = false;
     bool micReady = false, capturing = false;
     uint64_t next = 0, done = 0;
     uint32_t inFlight = 0;
+    uint32_t pending[kDmaSlots] = {}, pendingMask = 0;
+    bool writeFailed = false;
+    uint32_t votes = 0, graphs = 0;
     uint64_t capNext = 0, capDone = 0, capPos = 0;
     uint32_t capInFlight = 0;
 } gAudio;
@@ -179,41 +196,41 @@ void geniDrain() {
     if (geni_i2c_busy(&gAudio.i2c)) (void)geni_i2c_timeout(&gAudio.i2c);
 }
 
-bool fs19xxRead16(uint8_t addr, uint8_t reg, uint16_t &out) {
+bool ampRead16(uint8_t addr, uint8_t reg, uint16_t &out) {
     gAudio.i2c.address = addr;
     uint8_t buf[2] = {};
     if (geni_i2c_start_read_buffer(&gAudio.i2c, &reg, 1, buf, 2) == 0) {
-        for (unsigned t = 0; t < 25; ++t) {
+        for (unsigned t = 0; t < (kMuyu ? 250u : 25u); ++t) {
             int st = geni_i2c_poll(&gAudio.i2c);
             if (st == GeniDone) { out = (uint16_t)(((uint16_t)buf[0] << 8) | buf[1]); return true; }
             if (st == GeniFailed) break;
-            IOSleep(1);
+            if (kMuyu) IODelay(10); else IOSleep(1);
         }
         geniDrain();
     }
     if (geni_i2c_start_read_bytes(&gAudio.i2c, &reg, 1, 2) != 0) return false;
-    for (unsigned t = 0; t < 25; ++t) {
+    for (unsigned t = 0; t < (kMuyu ? 250u : 25u); ++t) {
         int st = geni_i2c_poll(&gAudio.i2c);
         if (st == GeniDone) {
             out = (uint16_t)(((gAudio.i2c.rx & 0xffu) << 8) | ((gAudio.i2c.rx >> 8) & 0xffu));
             return true;
         }
         if (st == GeniFailed) return false;
-        IOSleep(1);
+        if (kMuyu) IODelay(10); else IOSleep(1);
     }
     geniDrain();
     return false;
 }
 
-bool fs19xxWrite16(uint8_t addr, uint8_t reg, uint16_t val) {
+bool ampWrite16(uint8_t addr, uint8_t reg, uint16_t val) {
     gAudio.i2c.address = addr;
     const uint8_t pkt[3] = {reg, (uint8_t)(val >> 8), (uint8_t)(val & 0xffu)};
     if (geni_i2c_start_write_bytes(&gAudio.i2c, pkt, 3) != 0) return false;
-    for (unsigned t = 0; t < 25; ++t) {
+    for (unsigned t = 0; t < (kMuyu ? 250u : 25u); ++t) {
         int st = geni_i2c_poll(&gAudio.i2c);
         if (st == GeniDone) return true;
         if (st == GeniFailed) return false;
-        IOSleep(1);
+        if (kMuyu) IODelay(10); else IOSleep(1);
     }
     geniDrain();
     return false;
@@ -222,7 +239,7 @@ bool fs19xxWrite16(uint8_t addr, uint8_t reg, uint16_t val) {
 bool fs19xxReadStable(uint8_t addr, uint8_t reg, uint16_t &val) {
     uint16_t prev = 0, cur = 0;
     for (unsigned i = 0; i < 5; ++i) {
-        if (!fs19xxRead16(addr, reg, cur)) return false;
+        if (!ampRead16(addr, reg, cur)) return false;
         if (i && cur == prev) break;
         prev = cur;
     }
@@ -248,18 +265,18 @@ bool fs19xxApplyUnit(uint8_t addr, const UkeFs19xxUnit &u) {
         }
         return true;
     }
-    if (pos == 0 && len == 15u) return fs19xxWrite16(addr, reg, u.val);
+    if (pos == 0 && len == 15u) return ampWrite16(addr, reg, u.val);
     const uint16_t mask = (uint16_t)((((1u << (len + 1u)) - 1u) << pos) & 0xffffu);
     uint16_t cur = 0;
     if (!fs19xxReadStable(addr, reg, cur)) return false;
     cur = (uint16_t)((cur & ~mask) | (((uint32_t)u.val << pos) & mask));
-    return fs19xxWrite16(addr, reg, cur);
+    return ampWrite16(addr, reg, cur);
 }
 
-bool probeFs19xxAmps() {
+bool prepareAmpBus() {
     gAudio.gcc = mapWin(0x100000, 0x80000, gAudio.gccMap);
     gAudio.se = mapWin(0x88c000, 0x4000, gAudio.seMap);
-    gAudio.tlmm = mapWin(0xf100000, 0x9d000, gAudio.tlmmMap);
+    if (!gAudio.tlmm) gAudio.tlmm = mapWin(0xf100000, 0x9d000, gAudio.tlmmMap);
     if (!gAudio.gcc || !gAudio.se || !gAudio.tlmm) return false;
     {
         AppsSmmuLock lock;
@@ -291,10 +308,12 @@ bool probeFs19xxAmps() {
         __asm__ volatile("dsb sy" ::: "memory");
     };
     setI2cPin(44); setI2cPin(45);
-    for (unsigned i = 0; i < 4; ++i) setResetPin(kResetGpio[i], 0);
-    IOSleep(15);
-    for (unsigned i = 0; i < 4; ++i) setResetPin(kResetGpio[i], 1);
-    IOSleep(20);
+    if (!kMuyu) {
+        for (unsigned pin : kResetGpio) setResetPin(pin, 0);
+        IOSleep(15);
+        for (unsigned pin : kResetGpio) setResetPin(pin, 1);
+        IOSleep(20);
+    }
     gAudio.se[0x28 / 4] |= 0x7fu; gAudio.se[0xe30 / 4] |= 0xfu; gAudio.se[0x24 / 4] = 0x7fu;
     gAudio.se[0x20 / 4] = 1u; gAudio.se[0xe18 / 4] = 0u; gAudio.se[0x7c / 4] = clockSelect;
     gAudio.se[GENI_CLK_CFG / 4] = (7u << 4) | 1u; gAudio.se[GENI_SCL_COUNTERS / 4] = (10u << 20) | (12u << 10) | 26u;
@@ -302,20 +321,36 @@ bool probeFs19xxAmps() {
     const GeniIo io = {audioIoRead, audioIoWrite, const_cast<uint32_t *>(gAudio.se)};
     uint32_t geniCfg = 0;
     if (geni_i2c_prepare(&gAudio.i2c, &io, 0x34u, &geniCfg) != 0) { IOLog("UKE AUDIO: geni_prep fail cfg=%x st=%x\n", geniCfg, gAudio.se[0x40 / 4]); return false; }
+    native_audio_probe_stats[2] = (int32_t)(((clockSelect & 0xfu) << 24) | ((dfsCmd & 1u) << 28));
+    return true;
+}
+
+uint32_t ampPinLevels() {
     auto pinLevel = [&](unsigned gpio) -> uint32_t { return gAudio.tlmm[(gpio * 4096u + 4u) / 4u] & 1u; };
     const uint32_t pins = (pinLevel(44) << 0) | (pinLevel(45) << 1) | (pinLevel(30) << 2) |
                           (pinLevel(149) << 3) | (pinLevel(124) << 4) | (pinLevel(123) << 5);
+    return pins;
+}
+
+// Preserve the eight-word legacy ABI, including compacted IDs or GENI error.
+void recordAmps(unsigned found, uint32_t acked, uint32_t pins, const uint16_t *ids) {
+    native_audio_probe_stats[1] = (int32_t)found;
+    native_audio_probe_stats[2] = (int32_t)(acked | (pins << 16) | (uint32_t)native_audio_probe_stats[2]);
+    native_audio_probe_stats[7] = found ? (int32_t)((uint32_t)ids[0] | ((uint32_t)ids[1] << 16))
+                                         : (int32_t)(((uint32_t)gAudio.i2c.error << 24) | (gAudio.i2c.error_status & 0xffffffu));
+}
+
+bool probeFs19xxAmps() {
+    if (!prepareAmpBus()) return false;
+    const uint32_t pins = ampPinLevels();
     unsigned found = 0; uint16_t ids[4] = {}; uint32_t acked = 0;
     for (unsigned i = 0; i < 4; ++i) {
         uint16_t id = 0;
-        if (fs19xxRead16(kAmpAddr[i], 0x03u, id) && (id >> 8) == 0x29u) {
+        if (ampRead16(kAmpAddr[i], 0x03u, id) && (id >> 8) == 0x29u) {
             ids[found++] = id; gAudio.ampMask |= (uint8_t)(1u << i); acked |= (1u << (kAmpAddr[i] - 0x30u));
         }
     }
-    native_audio_probe_stats[1] = (int32_t)found;
-    native_audio_probe_stats[2] = (int32_t)(acked | (pins << 16) | ((clockSelect & 0xfu) << 24) | ((dfsCmd & 1u) << 28));
-    native_audio_probe_stats[7] = found ? (int32_t)((uint32_t)ids[0] | ((uint32_t)ids[1] << 16))
-                                         : (int32_t)(((uint32_t)gAudio.i2c.error << 24) | (gAudio.i2c.error_status & 0xffffffu));
+    recordAmps(found, acked, pins, ids);
     IOLog("UKE AUDIO: fs19xx found=%u mask=0x%x ids=%x/%x/%x/%x pins=0x%x\n",
            found, gAudio.ampMask, ids[0], ids[1], ids[2], ids[3], pins);
     for (unsigned i = 0; i < 4; ++i) setResetPin(kResetGpio[i], 0);
@@ -336,37 +371,37 @@ bool fs19xxPowerUpAll() {
         bool inited = false;
         for (unsigned tries = 0; tries < 5 && !inited; ++tries) {
             uint16_t v = 0;
-            fs19xxWrite16(addr, 0x10u, 0x0002u);
-            fs19xxRead16(addr, 0x10u, v);
+            ampWrite16(addr, 0x10u, 0x0002u);
+            ampRead16(addr, 0x10u, v);
             IOSleep(15);
-            fs19xxWrite16(addr, 0x10u, 0x0001u);
-            if (fs19xxRead16(addr, 0x0eu, v) && (v == 0x0003u || v == 0x0300u)) inited = true;
+            ampWrite16(addr, 0x10u, 0x0001u);
+            if (ampRead16(addr, 0x0eu, v) && (v == 0x0003u || v == 0x0300u)) inited = true;
         }
         if (!inited) continue;
-        bool ok = fs19xxWrite16(addr, 0x14u, (uint16_t)(p.tcoef << 1));
+        bool ok = ampWrite16(addr, 0x14u, (uint16_t)(p.tcoef << 1));
         for (unsigned j = 0; j < 51u && ok; ++j) {
             UkeFs19xxUnit u = kUkeFs19xxCommon[j];
             if (j == 24u) u.val = p.val24; else if (j == 25u) u.val = p.val25;
             ok = fs19xxApplyUnit(addr, u);
         }
         for (unsigned j = 0; j < 15u && ok; ++j) ok = fs19xxApplyUnit(addr, kUkeFs19xxMusic[j]);
-        if (ok) ok = fs19xxWrite16(addr, 0x30u, 0x0310u);
+        if (ok) ok = ampWrite16(addr, 0x30u, 0x0310u);
         IOSleep(10);
         uint16_t i2s = 0;
         if (ok) ok = fs19xxReadStable(addr, 0x17u, i2s);
         if (ok) {
             i2s = (uint16_t)((i2s & 0x0fffu) | (0x9u << 12) | (1u << 11));
-            ok = fs19xxWrite16(addr, 0x17u, i2s);
+            ok = ampWrite16(addr, 0x17u, i2s);
         }
-        if (ok) ok = fs19xxWrite16(addr, 0x0bu, 0xca91u);
-        if (ok) ok = fs19xxWrite16(addr, 0xa1u, 0x0260u);
-        if (ok) ok = fs19xxWrite16(addr, 0xa2u, 0x0540u);
-        if (ok) ok = fs19xxWrite16(addr, 0xa3u, 0x0018u);
-        fs19xxWrite16(addr, 0x0bu, 0x0000u);
-        if (ok) ok = fs19xxWrite16(addr, 0x11u, 0x00efu);
-        if (ok) ok = fs19xxWrite16(addr, 0x10u, 0x0000u);
-        if (ok) ok = fs19xxWrite16(addr, 0x16u, (0xdfu << 8) | 0x00c0u);
-        if (ok) ok = fs19xxWrite16(addr, 0x30u, 0x0310u);
+        if (ok) ok = ampWrite16(addr, 0x0bu, 0xca91u);
+        if (ok) ok = ampWrite16(addr, 0xa1u, 0x0260u);
+        if (ok) ok = ampWrite16(addr, 0xa2u, 0x0540u);
+        if (ok) ok = ampWrite16(addr, 0xa3u, 0x0018u);
+        ampWrite16(addr, 0x0bu, 0x0000u);
+        if (ok) ok = ampWrite16(addr, 0x11u, 0x00efu);
+        if (ok) ok = ampWrite16(addr, 0x10u, 0x0000u);
+        if (ok) ok = ampWrite16(addr, 0x16u, (0xdfu << 8) | 0x00c0u);
+        if (ok) ok = ampWrite16(addr, 0x30u, 0x0310u);
         if (ok) ++okCount;
     }
     IOLog("UKE AUDIO: fs19xx powerUp ok=%u\n", okCount);
@@ -379,17 +414,17 @@ void fs19xxUnmuteAll() {
     for (unsigned poll = 0; poll < 40 && lockedMask != gAudio.ampMask; ++poll) {
         for (unsigned i = 0; i < 4; ++i) {
             if (!(gAudio.ampMask & (1u << i)) || (lockedMask & (1u << i))) continue;
-            if (fs19xxRead16(kAmpAddr[i], 0x00u, st[i]) && (st[i] & 0x0002u)) lockedMask |= (1u << i);
+            if (ampRead16(kAmpAddr[i], 0x00u, st[i]) && (st[i] & 0x0002u)) lockedMask |= (1u << i);
         }
         if (lockedMask != gAudio.ampMask) IOSleep(10);
     }
     for (unsigned i = 0; i < 4; ++i) {
         if (!(lockedMask & (1u << i))) continue;
-        fs19xxWrite16(kAmpAddr[i], 0x30u, 0x0210u);
+        ampWrite16(kAmpAddr[i], 0x30u, 0x0210u);
         IOSleep(10);
         uint16_t ts = 0;
         if (fs19xxReadStable(kAmpAddr[i], 0x4cu, ts) && !(ts & 0x0008u))
-            fs19xxWrite16(kAmpAddr[i], 0x4cu, (uint16_t)(ts | 0x0008u));
+            ampWrite16(kAmpAddr[i], 0x4cu, (uint16_t)(ts | 0x0008u));
     }
     gAudio.unmuted = (lockedMask != 0);
     native_audio_probe_stats[6] = (int32_t)lockedMask;
@@ -397,18 +432,22 @@ void fs19xxUnmuteAll() {
 }
 
 void fs19xxPowerDownAll() {
-    for (unsigned i = 0; i < 4; ++i) if (gAudio.ampMask & (1u << i)) fs19xxWrite16(kAmpAddr[i], 0x30u, 0x0310u);
+    for (unsigned i = 0; i < 4; ++i) if (gAudio.ampMask & (1u << i)) ampWrite16(kAmpAddr[i], 0x30u, 0x0310u);
     IOSleep(10);
     for (unsigned i = 0; i < 4; ++i) {
         if (!(gAudio.ampMask & (1u << i))) continue;
-        fs19xxWrite16(kAmpAddr[i], 0x10u, 0x0001u);
-        fs19xxWrite16(kAmpAddr[i], 0x11u, 0x0000u);
+        ampWrite16(kAmpAddr[i], 0x10u, 0x0001u);
+        ampWrite16(kAmpAddr[i], 0x11u, 0x0000u);
     }
     for (unsigned i = 0; i < 4; ++i) setResetPin(kResetGpio[i], 0);
     gAudio.unmuted = false;
 }
 
-void dspState(void *, int up) { __atomic_store_n(&gAudio.up, up ? 1u : 0u, __ATOMIC_RELEASE); }
+void dspState(void *, int up) {
+    audioSet(native_audio_diag.glink, up ? 1u : 0u);
+    if (!up) audioSet(native_audio_diag.spf, 0);
+    __atomic_store_n(&gAudio.up, up ? 1u : 0u, __ATOMIC_RELEASE);
+}
 
 void dspReceive(void *, const uint8_t *data, uint32_t bytes) {
     if (!data || !bytes || bytes > GPR_MAX_PACKET || !gAudio.lock) return;
@@ -434,9 +473,9 @@ bool nextAnswer(ArAnswer &a, uint32_t ms) {
             got = true;
         }
         IOSimpleLockUnlockEnableInterrupt(gAudio.lock, st);
-        if (got) { if (ar_parse(r.data, r.bytes, &a) > 0) return true; continue; }
+        if (got && ar_parse(r.data, r.bytes, &a) > 0) return true;
         if (nowMs() >= end) return false;
-        IOSleep(1);
+        if (!got) IOSleep(1);
     }
 }
 
@@ -447,26 +486,35 @@ bool sendPkt(const uint8_t *pkt, uint32_t len) {
 void handleAsync(const ArAnswer &a);
 
 bool command(uint32_t len, const uint8_t *pkt, uint32_t opcode) {
-    if (!sendPkt(pkt, len)) return false;
+    GprPacket request = {};
+    auto fail = [&](unsigned kind, uint32_t status) {
+        auto &d = native_audio_diag;
+        // Preserve the first failure across STOP/CLOSE and vote releases.
+        if (!__atomic_load_n(&d.cmdFailure, __ATOMIC_ACQUIRE)) {
+            audioSet(d.cmdOp, opcode);
+            audioSet(d.cmdToken, request.token);
+            audioSet(d.cmdStatus, status);
+            audioSet(d.cmdFailure, kind);
+        }
+        IOLog("AUDIO: command %x token %u failure %u status %x\n", opcode, request.token, kind, status);
+        return false;
+    };
+    if (gpr_decode(pkt, len, &request) != GprOk || request.opcode != opcode || !sendPkt(pkt, len)) return fail(1, 0);
     const uint64_t end = nowMs() + 2000;
     ArAnswer a;
-    while (nowMs() < end && nextAnswer(a, 2000)) {
-        if (a.opcode == GPR_OP_BASIC_RESULT && a.result_opcode == opcode) {
-            native_audio_probe_stats[4] = (int32_t)a.status;
-            return a.status == 0;
-        }
-        if (opcode == AR_OP_MEM_MAP && a.opcode == AR_OP_MEM_MAP_DONE) {
+    for (;;) {
+        const uint64_t now = nowMs();
+        if (now >= end || !nextAnswer(a, (uint32_t)(end - now))) break;
+        if (!ar_matches(&a, request.token, opcode)) { handleAsync(a); continue; }
+        if (a.opcode == AR_OP_MEM_MAP_DONE) {
             gAudio.handle = a.handle;
-            return a.handle != 0;
+            return a.handle != 0 || fail(4, 0);
         }
-        if (opcode == AR_OP_PRM_REQUEST && a.opcode == AR_OP_PRM_REQUEST_DONE) {
-            native_audio_probe_stats[4] = (int32_t)a.status;
-            return a.status == 0;
-        }
-        handleAsync(a);
+        native_audio_probe_stats[4] = (int32_t)a.status;
+        return a.status == 0 || fail(3, a.status);
     }
     native_audio_probe_stats[5] = native_audio_probe_stats[5] + 1;
-    return false;
+    return fail(2, 0);
 }
 
 bool dspReady() {
@@ -479,10 +527,10 @@ bool dspReady() {
             const uint64_t end = nowMs() + 1000;
             ArAnswer a;
             while (nowMs() < end && nextAnswer(a, 1000)) {
-                if (a.opcode == GPR_OP_APM_SPF_STATE) {
+                if (a.token == p.token && a.opcode == GPR_OP_APM_SPF_STATE) {
                     native_audio_probe_stats[3] = native_audio_probe_stats[3] + 1;
                     native_audio_probe_stats[4] = (int32_t)a.status;
-                    if (a.status == 1) return true;
+                    if (a.status == 1) { audioSet(native_audio_diag.spf, 1); return true; }
                     break;
                 }
             }
@@ -494,7 +542,7 @@ bool dspReady() {
 
 bool setupBufferAndSmmu() {
     uint64_t pa = kLowBuffer;
-    PE_parse_boot_argn("audio-pa", &pa, sizeof pa);
+    if (!kMuyu) PE_parse_boot_argn("audio-pa", &pa, sizeof pa);
     if ((pa & 0xfffu) || pa + kBufferBytes > 0x100000000ULL) return false;
     volatile uint32_t *buf = mapWin(pa, kBufferBytes, gAudio.lowMap, kIOMapCopybackCache);
     volatile uint32_t *smmu = mapWin(kSmmuBase, kSmmuSize, gAudio.smmuMap, kIOMapInhibitCache);
@@ -516,7 +564,8 @@ bool setupBufferAndSmmu() {
         else IOLog("UKE AUDIO: smmu 0x%x err=%s\n", kStreams[i], e);
     }
     IOLog("UKE AUDIO: smmu bypass mask=0x%x pa=0x%llx\n", okMask, (unsigned long long)pa);
-    return (okMask & 1u) != 0;
+    audioSet(native_audio_diag.smmu, okMask);
+    return kMuyu ? okMask == 3u : (okMask & 1u) != 0;
 }
 
 bool setupLpassPins() {
@@ -524,10 +573,12 @@ bool setupLpassPins() {
     const bool v1 = command(ar_prm_vote(b, sizeof b, AR_PRM_IID, ++gAudio.token, AR_HW_MACRO, 1), b, AR_OP_PRM_REQUEST);
     const bool v2 = command(ar_prm_vote(b, sizeof b, AR_PRM_IID, ++gAudio.token, AR_HW_DCODEC, 1), b, AR_OP_PRM_REQUEST);
     IOLog("UKE AUDIO: PRM votes macro=%u dcodec=%u\n", (unsigned)v1, (unsigned)v2);
+    gAudio.votes = (v1 ? 1u : 0u) | (v2 ? 2u : 0u);
+    audioSet(native_audio_diag.prm, gAudio.votes);
     if (!v1 || !v2) return false;
     gAudio.lpi = mapWin(kLpassTlmm, 0x17000, gAudio.lpiMap);
     if (!gAudio.lpi) return false;
-    static const struct { unsigned pin; uint32_t pull; } pins[4] = {{6u, 0u}, {7u, 0u}, {8u, 0u}, {9u, 1u}};
+    static const struct { unsigned pin; uint32_t pull; } pins[4] = {{6u, 0u}, {7u, 0u}, {8u, 0u}, {9u, kMuyu ? 0u : 1u}};
     for (const auto &p : pins) gAudio.lpi[(p.pin * 0x1000u) / 4u] = (2u << 2) | (3u << 6) | p.pull;
     __asm__ volatile("dsb sy" ::: "memory");
     return true;
@@ -537,11 +588,16 @@ bool openTdmGraphs() {
     uint8_t b[GPR_MAX_PACKET];
     const ArFormat f = {kRate, 16u, (uint16_t)kDspChannels};
     if (!command(ar_open_uke_speaker_device(b, sizeof b, kPort, ++gAudio.token), b, AR_OP_GRAPH_OPEN)) { IOLog("UKE AUDIO: open dev fail\n"); return false; }
+    gAudio.graphs |= 1u;
+    audioSet(native_audio_diag.graph, gAudio.graphs);
     if (!command(ar_config_uke_speaker_device(b, sizeof b, kPort, ++gAudio.token, &f), b, AR_OP_SET_CFG)) { IOLog("UKE AUDIO: cfg dev fail\n"); return false; }
     if (!command(ar_open_uke_playback_stream(b, sizeof b, kPort, ++gAudio.token), b, AR_OP_GRAPH_OPEN)) { IOLog("UKE AUDIO: open stream fail\n"); return false; }
+    gAudio.graphs |= 2u;
+    audioSet(native_audio_diag.graph, gAudio.graphs);
     if (!command(ar_config_uke_playback_stream(b, sizeof b, kPort, ++gAudio.token, &f), b, AR_OP_SET_CFG)) { IOLog("UKE AUDIO: cfg stream fail\n"); return false; }
     if (!command(ar_config_uke_playback_shmem(b, sizeof b, kPort, ++gAudio.token, &f), b, AR_OP_SET_CFG)) { IOLog("UKE AUDIO: cfg shmem fail\n"); return false; }
     if (!command(ar_map(b, sizeof b, kPort, ++gAudio.token, gAudio.dspAddr, kBufferBytes), b, AR_OP_MEM_MAP)) { IOLog("UKE AUDIO: mem map fail\n"); return false; }
+    audioSet(native_audio_diag.mapped, 1);
     IOLog("UKE AUDIO: TDM graphs opened & mapped handle=0x%x\n", gAudio.handle);
     return true;
 }
@@ -574,10 +630,8 @@ bool setupSharedRings() {
     return true;
 }
 
-bool submit(uint64_t n) {
-    uint8_t b[GPR_MAX_PACKET];
-    const uint32_t slot = (uint32_t)(n % kDmaSlots);
-    int16_t *dst = reinterpret_cast<int16_t *>(gAudio.bufferVa + slot * kPeriodBytes);
+void fillPlayback(int16_t *dst, uint64_t n) {
+    // Muyu Music I2SCTRL2 RX slots by address: TL=2, BL=0, TR=1, BR=3.
     const uint32_t at = (uint32_t)((n * kPeriodFrames) % kRingFrames);
     for (uint32_t i = 0; i < kPeriodFrames; ++i) {
         const uint32_t idx = (at + i) % kRingFrames;
@@ -585,9 +639,27 @@ bool submit(uint64_t n) {
         dst[i * 4u + 0u] = l; dst[i * 4u + 1u] = r; dst[i * 4u + 2u] = l; dst[i * 4u + 3u] = r;
         if (!gAudio.tone) { gAudio.out[idx * 2u] = 0; gAudio.out[idx * 2u + 1u] = 0; }
     }
+}
+
+bool submit(uint64_t n) {
+    uint8_t b[GPR_MAX_PACKET];
+    const uint32_t slot = (uint32_t)(n % kDmaSlots);
+    int16_t *dst = reinterpret_cast<int16_t *>(gAudio.bufferVa + slot * kPeriodBytes);
+    if (gAudio.pendingMask & (1u << slot)) return false;
+    if (kMuyu && (!gAudio.running || __atomic_load_n(&gAudio.ctl->out_written, __ATOMIC_ACQUIRE) < (n + 1) * kPeriodFrames)) {
+        if (gAudio.running) __atomic_fetch_add(&gAudio.ctl->out_late, 1u, __ATOMIC_RELAXED);
+        memset(dst, 0, kPeriodBytes);
+    } else {
+        fillPlayback(dst, n);
+    }
     cacheClean(dst, kPeriodBytes);
-    if (!sendPkt(b, ar_write_uke(b, sizeof b, kPort, (uint32_t)n, gAudio.dspAddr + slot * kPeriodBytes, gAudio.handle, kPeriodBytes))) return false;
+    // Keep playback tokens distinct across restarts, with the slot in the low bits.
+    const uint32_t token = kMuyu ? (gAudio.dmaToken++ * kDmaSlots + slot) : (uint32_t)n;
+    if (!sendPkt(b, ar_write_uke(b, sizeof b, kPort, token, gAudio.dspAddr + slot * kPeriodBytes, gAudio.handle, kPeriodBytes))) return false;
+    gAudio.pending[slot] = token;
+    gAudio.pendingMask |= 1u << slot;
     ++gAudio.inFlight;
+    audioCount(native_audio_diag.submitted);
     return true;
 }
 
@@ -722,7 +794,7 @@ void stopInput() {
     uint8_t b[GPR_MAX_PACKET];
     for (uint32_t sg : kMicDown)
         command(ar_graph_command(b, sizeof b, kPort, ++gAudio.token, AR_OP_GRAPH_STOP, sg), b, AR_OP_GRAPH_STOP);
-    if (gAudio.ctl) __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+    if (gAudio.ctl) __atomic_and_fetch(&gAudio.ctl->state, ~(uint32_t)ShengAudioInputRunning, __ATOMIC_ACQ_REL);
     IOLog("UKE MIC: capture stopped frames=%llu peak=%d\n",
           (unsigned long long)(gAudio.capDone * kPeriodFrames), native_mic_capture[5]);
 }
@@ -919,12 +991,30 @@ bool micBringUp() {
 
 void handleAsync(const ArAnswer &a) {
     if (a.opcode == AR_OP_WRITE_DONE) {
-        if (gAudio.inFlight) --gAudio.inFlight;
-        ++gAudio.done;
-        if (gAudio.ctl) gAudio.ctl->out_frames = gAudio.done * kPeriodFrames;
+        const unsigned slot = a.token % kDmaSlots;
+        if (!(gAudio.pendingMask & (1u << slot)) || gAudio.pending[slot] != a.token ||
+            a.handle != gAudio.handle || a.address != gAudio.dspAddr + slot * kPeriodBytes) return;
+        gAudio.pendingMask &= ~(1u << slot);
+        --gAudio.inFlight;
         native_audio_probe_stats[3] = native_audio_probe_stats[3] + 1;
+        if (a.status) {
+            audioSet(native_audio_diag.writeStatus, a.status);
+            gAudio.writeFailed = true;
+        } else {
+            audioCount(native_audio_diag.completed);
+        }
+        if (kMuyu) {
+            if (gAudio.running && !a.status) gAudio.ctl->out_frames = ++gAudio.done * kPeriodFrames;
+            return;
+        }
+        if (!a.status) ++gAudio.done;
+        if (gAudio.ctl) gAudio.ctl->out_frames = gAudio.done * kPeriodFrames;
         while (gAudio.running && gAudio.inFlight < kInFlight) { if (!submit(gAudio.next)) break; ++gAudio.next; }
-    } else if (a.opcode == AR_OP_READ_DONE) {
+    } else if (kMuyu && a.opcode == GPR_OP_BASIC_RESULT && a.result_opcode == AR_OP_WRITE && a.status &&
+               (gAudio.pendingMask & (1u << (a.token % kDmaSlots))) && gAudio.pending[a.token % kDmaSlots] == a.token) {
+        audioSet(native_audio_diag.writeStatus, a.status);
+        gAudio.writeFailed = true;
+    } else if (!kMuyu && a.opcode == AR_OP_READ_DONE) {
         captured(a);
     }
 }
@@ -944,7 +1034,7 @@ void startOutput() {
     if (!gAudio.tone) memset(gAudio.out, 0, kRingFrames * SHENG_AUDIO_OUT_CHANNELS * 2u);
     gAudio.next = gAudio.done = (framesNow() + kPeriodFrames - 1u) / kPeriodFrames;
     if (gAudio.ctl) gAudio.ctl->out_frames = 0;
-    gAudio.inFlight = 0;
+    gAudio.inFlight = gAudio.pendingMask = 0;
     gAudio.running = true;
     while (gAudio.inFlight < kInFlight && submit(gAudio.next)) ++gAudio.next;
     fs19xxUnmuteAll();
@@ -956,7 +1046,7 @@ void stopOutput() {
     gAudio.running = false;
     graphCmd(AR_OP_GRAPH_STOP);
     fs19xxPowerDownAll();
-    if (gAudio.ctl) __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
+    if (gAudio.ctl) __atomic_and_fetch(&gAudio.ctl->state, ~(uint32_t)ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
 }
 
 void serve(uint32_t ms) {
@@ -987,25 +1077,292 @@ void playBootTone() {
     gAudio.tone = false;
 }
 
-void worker(void *, wait_result_t) {
-    gAudio.lock = IOSimpleLockAlloc();
-    if (!gAudio.lock) { native_audio_probe_stats[0] = -1; return; }
-    probeFs19xxAmps();
+void stage(int value) {
+    native_audio_probe_stats[0] = value;
+    if (value < 0) audioSet(native_audio_diag.error, (uint32_t)value);
+    else audioSet(native_audio_diag.stage, (uint32_t)value);
+}
+
+int connectDsp() {
     static const ShengAdspClient client = {dspState, dspReceive};
     gAudio.channel = sheng_adsp_channel("adsp_apps", 512u, 20u, 0, &client, nullptr);
-    if (!gAudio.channel) { native_audio_probe_stats[0] = -2; return; }
-    native_audio_probe_stats[0] = 1;
+    if (!gAudio.channel) return -2;
+    stage(1);
     for (unsigned i = 0; i < 1500 && !__atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE); ++i) IOSleep(10);
-    if (!__atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE)) { native_audio_probe_stats[0] = -3; return; }
-    native_audio_probe_stats[0] = 2;
-    if (!dspReady()) { native_audio_probe_stats[0] = -4; return; }
-    native_audio_probe_stats[0] = 3;
+    if (!__atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE)) return -3;
+    stage(2);
+    if (!dspReady()) return -4;
+    stage(3);
+    return 0;
+}
+
+#ifdef MUYU_AW88261
+bool silentDma() {
+    // One traversal of the ring, no slot reuse or access to CoreAudio memory.
+    const uint64_t end = nowMs() + 500;
+    unsigned sent = 0;
+    while (sent < kDmaSlots || gAudio.inFlight) {
+        while (sent < kDmaSlots && gAudio.inFlight < kInFlight) {
+            if (!submit(sent)) return false;
+            ++sent;
+        }
+        const uint64_t now = nowMs();
+        ArAnswer a;
+        if (now >= end || !nextAnswer(a, (uint32_t)(end - now))) {
+            audioCount(native_audio_diag.timeouts);
+            return false;
+        }
+        // Drain already queued completions before refilling so an empty feeder
+        // is observable. Bound this even if other clients flood the channel.
+        for (unsigned i = 0; i < kReplySlots; ++i) {
+            handleAsync(a);
+            if (gAudio.writeFailed) return false;
+            if (!gAudio.inFlight || i + 1 == kReplySlots || !nextAnswer(a, 0)) break;
+        }
+        // Count software starvation only, excluding the intentional final drain.
+        if (!gAudio.inFlight && sent < kDmaSlots) audioCount(native_audio_diag.underruns);
+    }
+    return true;
+}
+
+// Uke's VA TDM sink owns the endpoint clock via PARAM_HW_EP_CLK_ATTR.
+// Do not request an additional QAIF clock or substitute Linux's QUI_MI2S.
+// 0 = off, 1 = graph started, 2 = CLKS observed, -1 = clock check failed.
+bool startEndpoint() {
+    auto &d = native_audio_diag;
+    audioSet(d.clockStatus, 0);
+    audioSet(d.tdm, 0);
+    if (!graphCmd(AR_OP_GRAPH_PREPARE)) { stage(-16); return false; }
+    if (!graphCmd(AR_OP_GRAPH_START)) { stage(-17); return false; }
+    audioSet(d.clockStatus, 1);
+    return true;
+}
+
+bool clockPresent(Aw88261::Quad &amps) {
+    const bool ok = amps.checkClocks();
+    audioSet(native_audio_diag.clockStatus, ok ? 2u : (uint32_t)-1);
+    if (ok) audioSet(native_audio_diag.tdm, kRate * 4 * 32); // configured rate, not a frequency measurement
+    return ok;
+}
+
+void stopEndpoint(Aw88261::Quad &amps, bool started) {
+    auto &d = native_audio_diag;
+    gAudio.running = false;
+    if (!amps.powerDown()) audioMark(d.cleanup, 1);
+    audioSet(d.running, 0);
+    if (gAudio.ctl) __atomic_fetch_and(&gAudio.ctl->state, ~(uint32_t)ShengAudioOutputRunning, __ATOMIC_RELEASE);
+    // Always try both stops, even on a partial start or a failed stream stop.
+    if (started) {
+        uint8_t b[GPR_MAX_PACKET];
+        constexpr uint32_t order[] = {AR_SG_UKE_PLAY, AR_SG_UKE_SPEAKER};
+        for (auto sg : order) {
+            if (!command(ar_graph_command(b, sizeof b, kPort, ++gAudio.token, AR_OP_GRAPH_STOP, sg), b, AR_OP_GRAPH_STOP))
+                audioMark(d.cleanup, 2);
+        }
+    }
+    gAudio.inFlight = gAudio.pendingMask = 0;
+}
+
+bool silentProbe(Aw88261::Quad &amps) {
+    auto &diag = native_audio_diag;
+    bool started = false;
+    auto run = [&]() -> int {
+        audioSet(diag.stage, 10);
+        if (!prepareAmpBus()) return -11;
+        int rc = muyu_audio_l7b_get();
+        audioSet(diag.rail, (uint32_t)(rc ? -rc : 1));
+        if (rc) return -12;
+        const bool all = amps.detect();
+        unsigned found = 0, acked = 0;
+        uint16_t ids[4] = {};
+        for (unsigned i = 0; i < 4; ++i) {
+            const uint32_t id = __atomic_load_n(&diag.id[i], __ATOMIC_ACQUIRE);
+            if (id == Aw88261::ChipId) {
+                ids[found++] = (uint16_t)id;
+                acked |= 1u << (4 + i);
+            }
+        }
+        recordAmps(found, acked, ampPinLevels(), ids);
+        if (!all) return -13;
+        audioSet(diag.stage, 11);
+        if (!amps.configure()) return -14;
+        const int dsp = connectDsp();
+        if (dsp) return dsp;
+        audioSet(diag.stage, 12);
+        if (!setupBufferAndSmmu()) return -5;
+        if (!setupLpassPins()) return -6;
+        if (!openTdmGraphs()) return -7;
+        native_audio_probe_stats[0] = 4;
+        audioSet(diag.stage, 13);
+        started = true;
+        if (!startEndpoint()) return (int)__atomic_load_n(&diag.error, __ATOMIC_ACQUIRE);
+        audioSet(diag.stage, 14);
+        if (!amps.clockDiagnostics()) return -18;
+        native_audio_probe_stats[6] = (int32_t)__atomic_load_n(&diag.pll, __ATOMIC_ACQUIRE);
+        audioSet(diag.stage, 15);
+        if (!silentDma()) return -19;
+        return clockPresent(amps) ? 0 : -21;
+    };
+    const int rc = run();
+    stopEndpoint(amps, started);
+    if (rc) stage(rc);
+    else if (__atomic_load_n(&diag.cleanup, __ATOMIC_ACQUIRE)) stage(-20);
+    else { stage(16); return true; }
+    return false;
+}
+
+// As on uke, graph handles and core votes belong to the published service.
+void releaseEndpoint() {
+    auto &diag = native_audio_diag;
+    uint8_t b[GPR_MAX_PACKET];
+    constexpr uint32_t order[] = {AR_SG_UKE_PLAY, AR_SG_UKE_SPEAKER};
+    auto graph = [&](uint32_t op, uint32_t sg) {
+        return command(ar_graph_command(b, sizeof b, kPort, ++gAudio.token, op, sg), b, op);
+    };
+    for (auto sg : order) {
+        if ((gAudio.graphs & (sg == AR_SG_UKE_PLAY ? 2u : 1u)) && !graph(AR_OP_GRAPH_CLOSE, sg))
+            audioMark(diag.cleanup, 4);
+    }
+    if (gAudio.handle && !command(ar_unmap(b, sizeof b, kPort, ++gAudio.token, gAudio.handle), b, AR_OP_MEM_UNMAP))
+        audioMark(diag.cleanup, 8);
+    for (unsigned block = AR_HW_DCODEC; block >= AR_HW_MACRO; --block) {
+        if ((gAudio.votes & (1u << (block - 1))) &&
+            !command(ar_prm_vote(b, sizeof b, AR_PRM_IID, ++gAudio.token, block, 0), b, AR_OP_PRM_RELEASE))
+            audioMark(diag.cleanup, 32);
+    }
+    // The channel client remains registered, but callbacks only use the reply queue.
+    IOMemoryMap *maps[] = {gAudio.lowMap, gAudio.smmuMap, gAudio.lpiMap,
+                           gAudio.seMap, gAudio.gccMap, gAudio.tlmmMap};
+    for (auto *map : maps) if (map) map->release();
+}
+
+bool wanted() {
+    return __atomic_load_n(&gAudio.want, __ATOMIC_SEQ_CST) != 0;
+}
+
+int streamMuyu(Aw88261::Quad &amps, bool &started) {
+    auto &d = native_audio_diag;
+    if (!amps.detect()) return -13;
+    if (!amps.configure()) return -14;
+    if (!wanted()) return 0;
+    started = true;
+    if (!startEndpoint()) return (int)__atomic_load_n(&d.error, __ATOMIC_ACQUIRE);
+    if (!amps.clockDiagnostics()) return -18;
+    if (!clockPresent(amps)) return -21;
+    if (!wanted()) return 0;
+    if (!amps.powerUpMuted()) return -22;
+    memset(gAudio.out, 0, kRingFrames * SHENG_AUDIO_OUT_CHANNELS * 2u);
+    auto *c = gAudio.ctl;
+    __atomic_store_n(&c->out_written, 0, __ATOMIC_RELEASE);
+    gAudio.next = gAudio.done = (framesNow() + kPeriodFrames - 1u) / kPeriodFrames;
+    gAudio.writeFailed = false;
+    gAudio.running = true;
+    uint64_t deadline = nowMs() + 50;
+    bool primed = false, received = false;
+    const uint64_t grace = gAudio.next + 250; // allow HAL's initial IO cycle and safety offset
+    while (wanted()) {
+        if (!__atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE)) return -23;
+        while (gAudio.inFlight < kInFlight) {
+            const uint64_t written = __atomic_load_n(&c->out_written, __ATOMIC_ACQUIRE);
+            if (written >= (gAudio.next + 1) * kPeriodFrames) received = true;
+            else if (received || gAudio.next >= grace) {
+                audioCount(d.underruns);
+                return -24;
+            }
+            if (!submit(gAudio.next)) return -25;
+            ++gAudio.next;
+        }
+        if (!primed) {
+            __atomic_fetch_or(&c->state, ShengAudioOutputRunning, __ATOMIC_RELEASE);
+            audioSet(d.running, 1);
+            stage(18);
+            primed = true;
+        }
+        const uint64_t before = gAudio.done;
+        ArAnswer a;
+        if (nextAnswer(a, 2)) {
+            for (unsigned i = 0; i < kReplySlots; ++i) {
+                handleAsync(a);
+                if (gAudio.writeFailed) return -26;
+                if (!gAudio.inFlight || i + 1 == kReplySlots || !nextAnswer(a, 0)) break;
+            }
+        }
+        if (!gAudio.inFlight) { audioCount(d.underruns); return -24; }
+        if (nowMs() >= deadline) { audioCount(d.timeouts); return -27; }
+        if (before != gAudio.done) {
+            deadline = nowMs() + 20;
+            if (wanted() && !(received ? amps.advance() : amps.checkClocks())) return -28;
+        }
+    }
+    return 0;
+}
+
+void serveMuyu(Aw88261::Quad &amps) {
+    for (;;) {
+        if (!wanted()) { IOSleep(5); continue; }
+        __atomic_store_n(&gAudio.active, 1u, __ATOMIC_SEQ_CST);
+        if (wanted()) {
+            bool started = false;
+            audioSet(native_audio_diag.error, 0);
+            audioSet(native_audio_diag.cmdOp, 0);
+            audioSet(native_audio_diag.cmdToken, 0);
+            audioSet(native_audio_diag.cmdStatus, 0);
+            audioSet(native_audio_diag.cmdFailure, 0);
+            audioSet(native_audio_diag.writeStatus, 0);
+            const int rc = streamMuyu(amps, started);
+            stopEndpoint(amps, started);
+            if (rc) stage(rc);
+            else if (__atomic_load_n(&native_audio_diag.cleanup, __ATOMIC_ACQUIRE)) stage(-20);
+            else stage(17);
+            __atomic_store_n(&gAudio.want, 0u, __ATOMIC_RELEASE); // no automatic retry on fault
+        }
+        __atomic_store_n(&gAudio.active, 0u, __ATOMIC_SEQ_CST);
+    }
+}
+
+void stopRequest() {
+    __atomic_store_n(&gAudio.want, 0u, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&gAudio.active, __ATOMIC_SEQ_CST)) IOSleep(1);
+}
+#endif
+
+bool publishAudio() {
+    void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!modHandle) { stage(-9); return false; }
+    native_audio_service_static_init();
+    if (OSMetaClass::postModLoad(modHandle)) { stage(-10); return false; }
+    __atomic_store_n(&gAudio.ready, true, __ATOMIC_RELEASE);
+    sheng_audio_service_start();
+    if (__atomic_load_n(&native_audio_service[0], __ATOMIC_ACQUIRE) != 1) {
+        __atomic_store_n(&gAudio.ready, false, __ATOMIC_RELEASE);
+        stage(-29);
+        return false;
+    }
+    return true;
+}
+
+void worker(void *, wait_result_t) {
+    gAudio.lock = IOSimpleLockAlloc();
+    if (!gAudio.lock) { stage(-1); return; }
+#ifdef MUYU_AW88261
+    Aw88261::Quad amps({ampRead16, ampWrite16, setResetPin, [](unsigned ms) { IOSleep(ms); }});
+    if (!silentProbe(amps)) { releaseEndpoint(); return; }
+    if (!setupSharedRings()) { stage(-8); releaseEndpoint(); return; }
+    if (!uke_register_audio_sleep()) { stage(-30); releaseEndpoint(); return; }
+    if (!publishAudio()) { releaseEndpoint(); return; }
+    stage(17);
+    serveMuyu(amps);
+    return;
+#endif
+    probeFs19xxAmps();
+    const int rc = connectDsp();
+    if (rc) { stage(rc); return; }
     if (!gAudio.ampMask) return;
-    if (!setupBufferAndSmmu()) { native_audio_probe_stats[0] = -5; return; }
-    if (!setupLpassPins()) { native_audio_probe_stats[0] = -6; return; }
-    if (!openTdmGraphs()) { native_audio_probe_stats[0] = -7; return; }
-    native_audio_probe_stats[0] = 4;
-    if (!setupSharedRings()) { native_audio_probe_stats[0] = -8; return; }
+    if (!setupBufferAndSmmu()) { stage(-5); return; }
+    if (!setupLpassPins()) { stage(-6); return; }
+    if (!openTdmGraphs()) { stage(-7); return; }
+    stage(4);
+    if (!setupSharedRings()) { stage(-8); return; }
 
     uint32_t bootTone = 0;
     if (PE_parse_boot_argn("audio-tone", &bootTone, sizeof bootTone) && bootTone) playBootTone();
@@ -1013,13 +1370,8 @@ void worker(void *, wait_result_t) {
     /* Bring up WCD939x internal microphone capture (non-fatal if hardware/route unavailable) */
     micBringUp();
 
-    void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-    if (!modHandle) { native_audio_probe_stats[0] = -9; return; }
-    native_audio_service_static_init();
-    if (OSMetaClass::postModLoad(modHandle)) { native_audio_probe_stats[0] = -10; return; }
-    sheng_audio_service_start();
-    gAudio.ready = true;
-    native_audio_probe_stats[0] = 5;
+    if (!publishAudio()) return;
+    stage(5);
     IOLog("UKE AUDIO: ShengAudio service published, entering serve loop\n");
     serve(0);
 }
@@ -1034,18 +1386,49 @@ extern "C" IOBufferMemoryDescriptor *sheng_audio_memory(uint32_t type) {
 }
 
 extern "C" int sheng_audio_request(uint32_t selector) {
-    if (!gAudio.ready) return -1;
+    if (!__atomic_load_n(&gAudio.ready, __ATOMIC_ACQUIRE)) return -1;
+#ifdef MUYU_AW88261
+    if (selector > ShengAudioStopOutput) return -1;
+    IOLockLock(gAudio.requests);
+    int result = 0;
+    if (selector == ShengAudioStopOutput) stopRequest();
+    else if (gAudio.suspended || !__atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE) ||
+             __atomic_load_n(&native_audio_diag.cleanup, __ATOMIC_ACQUIRE) ||
+             __atomic_load_n(&native_audio_diag.fault, __ATOMIC_ACQUIRE)) result = -1;
+    else __atomic_store_n(&gAudio.want, 1u, __ATOMIC_SEQ_CST);
+    IOLockUnlock(gAudio.requests);
+    return result;
+#endif
     if (selector == ShengAudioStartOutput) { __atomic_or_fetch(&gAudio.want, ShengAudioOutputRunning, __ATOMIC_ACQ_REL); return 0; }
-    if (selector == ShengAudioStopOutput) { __atomic_and_fetch(&gAudio.want, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL); return 0; }
+    if (selector == ShengAudioStopOutput) { __atomic_and_fetch(&gAudio.want, ~(uint32_t)ShengAudioOutputRunning, __ATOMIC_ACQ_REL); return 0; }
     if (selector == ShengAudioStartInput) { __atomic_or_fetch(&gAudio.want, ShengAudioInputRunning, __ATOMIC_ACQ_REL); return 0; }
-    if (selector == ShengAudioStopInput) { __atomic_and_fetch(&gAudio.want, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL); return 0; }
+    if (selector == ShengAudioStopInput) { __atomic_and_fetch(&gAudio.want, ~(uint32_t)ShengAudioInputRunning, __ATOMIC_ACQ_REL); return 0; }
     return -1;
 }
 
+#ifdef MUYU_AW88261
+extern "C" void muyu_audio_suspend(bool sleeping) {
+    if (!gAudio.requests) return;
+    IOLockLock(gAudio.requests);
+    gAudio.suspended = sleeping;
+    if (sleeping) stopRequest();
+    IOLockUnlock(gAudio.requests);
+}
+#endif
+
 extern "C" void uke_audio_probe(void) {
     unsigned adsp = 0;
+#ifdef MUYU_AW88261
+    // Hold all four in hardware reset even if ADSP is disabled or the worker cannot start.
+    gAudio.tlmm = mapWin(0xf100000, 0x9d000, gAudio.tlmmMap);
+    if (!gAudio.tlmm) { stage(-11); return; }
+    Aw88261::Quad::resetPins(setResetPin, false);
+    gAudio.requests = IOLockAlloc();
+    if (!gAudio.requests) { stage(-1); return; }
+#endif
     if (!PE_parse_boot_argn("adsp", &adsp, sizeof adsp) || adsp < 2u) return;
     thread_t th = nullptr;
     // Run audio DSP feeder at MAXPRI_KERNEL (95) to avoid underruns under heavy UI/gaming load.
     if (kernel_thread_start_priority(worker, nullptr, 95, &th) == KERN_SUCCESS) thread_deallocate(th);
+    else stage(-1);
 }
