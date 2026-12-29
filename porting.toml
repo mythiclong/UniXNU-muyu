@@ -310,7 +310,8 @@ procedure = ["./unixnu build payload --kernel kernel.macho --unique-chip-id HEX 
   "./unixnu bootimg --uefi ../uefi-uke --dtb ../uke-port/data/vendor_boot.dtb --ramdisk none -D ../UniXNU-uke-format2",
   "scripts/package.sh --check --os macos-27.3-uke   # deps, preflight and the patch series, no build",
   "scripts/package.sh --check --os macos-27.3-26C5035r"]
-findings = ["muyu: the inline payload is 64 MiB. Both packers reproduced the reference images byte-for-byte on the Python 3.12 build host. Previous Known-Good is chosen manually; a failed kernel cannot trigger automatic rollback.",
+findings = ["muyu: the standalone host capacity check distinguishes a geometric fit from matching MuyuLayout.h sizes. A synthetic 72 GiB partition can fit 48 GiB of Data but cannot fit the reference 56 GiB.",
+  "muyu: the inline payload is 64 MiB. Both packers reproduced the reference images byte-for-byte on the Python 3.12 build host. Previous Known-Good is chosen manually; a failed kernel cannot trigger automatic rollback.",
   "The v4 header parsing and the existing-/chosen fdtput tolerance stay board-side; upstream expects a fresh /chosen.",
   "payload.img and boot.img build on Linux; userdata imaging and skip-setup still need macOS.",
   "Adopted the official pipeline (docs/porting/packaging.md): scripts/package.sh is the fixed template copied unchanged, and the board adds [package] and [package.defconfig] only. --check on 2026-11-11 resolved 144 patches for macos-27.3-uke (uke-macos_defconfig) and 110 for macos-27.3-26C5035r (uke_defconfig), both exit 0.",
