@@ -602,6 +602,7 @@ void releaseInputs() {
     uint8_t keyboard[WN8030_KEYBOARD_REPORT], consumer[WN8030_CONSUMER_REPORT], touchpad[WN8030_TOUCHPAD_REPORT];
     wn8030_release_reports(keyboard, consumer, touchpad);
     gKb->fnHeld = 0;
+    gKb->backlightHotkeyHeld = 0;
     gKb->micKeyDown = false;
     IOService *hid = gKb->hid;
     if (!hid) return;
@@ -755,16 +756,7 @@ void handleReport(const Wn8030Frame &f, bool acceptInput) {
                 // Keyboard backlight hotkeys: Fn+Space cycles 0/25/50/75/100%,
                 // Fn+Up / Fn+Down adjusts by +/-20%. Swallow the key so it does not type.
                 const bool fnDown = (f.report[1] & 0x10u) != 0;
-                uint8_t hkMask = 0;
-                if (fnDown) {
-                    for (unsigned i = 3; i < WN8030_KEYBOARD_REPORT; ++i) {
-                        if (keyboard[i] == 0x2cu) {hkMask |= 1u; keyboard[i] = 0;}       // Space
-                        else if (keyboard[i] == 0x52u) {hkMask |= 2u; keyboard[i] = 0;}  // Up
-                        else if (keyboard[i] == 0x51u) {hkMask |= 4u; keyboard[i] = 0;}  // Down
-                    }
-                }
-                const uint8_t rising = hkMask & (uint8_t)~kb->backlightHotkeyHeld;
-                kb->backlightHotkeyHeld = hkMask;
+                const uint8_t rising = wn8030_backlight_hotkeys(&kb->backlightHotkeyHeld, fnDown, keyboard);
                 if (rising) {
                     uint8_t nextLevel = kb->backlight;
                     if (rising & 1u) {
@@ -774,7 +766,7 @@ void handleReport(const Wn8030Frame &f, bool acceptInput) {
                         else if (nextLevel < 100) nextLevel = 100;
                         else nextLevel = 0;
                     } else if (rising & 2u) {
-                        nextLevel = (nextLevel + 20 > WN8030_BACKLIGHT_MAX) ? WN8030_BACKLIGHT_MAX : (uint8_t)(nextLevel + 20);
+                        nextLevel = (nextLevel + 20u > WN8030_BACKLIGHT_MAX) ? WN8030_BACKLIGHT_MAX : (uint8_t)(nextLevel + 20u);
                     } else if (rising & 4u) {
                         nextLevel = (nextLevel >= 20) ? (uint8_t)(nextLevel - 20) : 0;
                     }
@@ -791,7 +783,7 @@ void handleReport(const Wn8030Frame &f, bool acceptInput) {
                 if (usage == 0x0079u || usage == 0x007au) {
                     uint8_t nextLevel = kb->backlight;
                     if (usage == 0x0079u)
-                        nextLevel = (nextLevel + 20 > WN8030_BACKLIGHT_MAX) ? WN8030_BACKLIGHT_MAX : (uint8_t)(nextLevel + 20);
+                        nextLevel = (nextLevel + 20u > WN8030_BACKLIGHT_MAX) ? WN8030_BACKLIGHT_MAX : (uint8_t)(nextLevel + 20u);
                     else
                         nextLevel = (nextLevel >= 20) ? (uint8_t)(nextLevel - 20) : 0;
                     kb->backlight = nextLevel;

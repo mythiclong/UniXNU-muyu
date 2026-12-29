@@ -212,6 +212,33 @@ void wn8030_keyboard_report(uint16_t *held, const uint8_t in[WN8030_KEYBOARD_REP
     if (*held) out[1] &= (uint8_t)~0x10u;
 }
 
+uint8_t wn8030_backlight_hotkeys(uint8_t *held, int fn_down,
+                                 uint8_t report[WN8030_KEYBOARD_REPORT])
+{
+    /* A rollover/error report cannot confirm that a key was released. */
+    for (unsigned i = 3; i < WN8030_KEYBOARD_REPORT; ++i)
+        if (report[i] >= 1 && report[i] <= 3) return 0;
+
+    uint8_t present = 0;
+    for (unsigned i = 3; i < WN8030_KEYBOARD_REPORT; ++i) {
+        uint8_t bit;
+        switch (report[i]) {
+        case 0x2c: bit = 1u; break; /* Space */
+        case 0x52: bit = 2u; break; /* Up */
+        case 0x51: bit = 4u; break; /* Down */
+        default: continue;
+        }
+        /* A consumed usage can move slots or outlive Fn. */
+        if (fn_down || (*held & bit)) {
+            present |= bit;
+            report[i] = 0;
+        }
+    }
+    const uint8_t rising = present & (uint8_t)~*held;
+    *held = present;
+    return rising;
+}
+
 unsigned wn8030_touchpad_report(const uint8_t in[WN8030_TOUCHPAD_REPORT],
                                uint8_t out[WN8030_TOUCHPAD_REPORT])
 {
