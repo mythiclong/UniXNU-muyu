@@ -780,9 +780,27 @@ void nw_mainline_shutdown(void) {
   kfree(snapshot);
   kfree(ring);
 }
+/* Scan and join expire in nw_mainline_run(), outside lx's timer queues.
+ * Use the same clock and take the earlier deadline if both are pending. */
+static unsigned cap_request_wait_locked(unsigned maximum) {
+  if (stopping || !radio.enabled || (!join_waiting && !scan_waiting)) return maximum;
+  const u64 now = lx_now_ms();
+  u64 due = join_waiting ? join_deadline : scan_deadline;
+  if (scan_waiting && scan_deadline < due) due = scan_deadline;
+  if (due <= now) return 0;
+  return due - now < maximum ? (unsigned)(due - now) : maximum;
+}
+unsigned nw_mainline_request_wait_ms(unsigned maximum) {
+  if (!maximum) return 0;
+  lx_shared_spin_lock(&boundary_lock);
+  maximum = cap_request_wait_locked(maximum);
+  lx_shared_spin_unlock(&boundary_lock);
+  return maximum;
+}
 unsigned nw_mainline_next_wait_ms(unsigned maximum) {
   lx_shared_spin_lock(&boundary_lock);
   if (p2p_preempt_reason != NW_ROC_END_NONE) { lx_shared_spin_unlock(&boundary_lock); return 0; }
+  maximum = cap_request_wait_locked(maximum);
   uint32_t wait = p2p_roc.state != NW_ROC_IDLE ? nw_roc_next_wait_ms(&p2p_roc, lx_now_ms()) : UINT32_MAX;
   lx_shared_spin_unlock(&boundary_lock);
   unsigned best = wait < maximum ? (unsigned)wait : maximum;
