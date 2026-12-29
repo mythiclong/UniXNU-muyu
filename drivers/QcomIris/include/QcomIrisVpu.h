@@ -40,9 +40,9 @@ enum qcom_iris_pc qcom_iris_vpu_pc_state(const struct qcom_iris_vpu_io *);
 /* after the power-collapse command: PC_READY and WFI polled */
 bool qcom_iris_vpu_pc_wait(const struct qcom_iris_vpu_io *);
 /* iris_vpu3_power_off_hardware's register part; the caller then turns the core clock and MVS0 off (iris_vpu_power_off_hw). */
-void qcom_iris_vpu3_power_off_hardware(const struct qcom_iris_vpu_io *, unsigned num_vpp_pipe);
+bool qcom_iris_vpu3_power_off_hardware(const struct qcom_iris_vpu_io *, unsigned num_vpp_pipe);
 /* iris_vpu_power_off_controller's register part; the caller then turns the controller clocks and MVS0C off. */
-void qcom_iris_vpu_power_off_controller(const struct qcom_iris_vpu_io *);
+bool qcom_iris_vpu_power_off_controller(const struct qcom_iris_vpu_io *);
 #ifdef __cplusplus
 }
 #endif

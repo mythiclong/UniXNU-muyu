@@ -254,14 +254,18 @@ evidence = [
 id = "network"
 status = "host-verified"
 components = ["Ath12kWifi"]
-paths = ["package/WifiNet.cpp", "package/WifiScan*.h", "package/WifiProbe.cpp", "package/ShengEthernet.cpp", "drivers/Ath12kWifi/**"]
+paths = ["package/WifiNet.cpp", "package/WifiScan*.h", "package/WifiProbe.cpp", "package/ShengEthernet.cpp", "drivers/Ath12kWifi/**",
+  "package/BluetoothProbe.cpp", "package/WcnPower.*", "scripts/check-wcn-power.py", "scripts/build-bluetooth-userspace.py"]
 inputs = ["muyu WCN7850, its firmware and unixnu-wpa_supplicant with the sheng backend."]
 configuration = ["macOS 27.3, ethernet=1 wifi=5, en0."]
 procedure = ["Cold boot with a saved network and no manual join; capture airportd AutoJoin requests, scan ages and association results before opening the Wi-Fi menu."]
 findings = ["muyu 2026-12-28, Pass 2: manual join works; scans took about 0.65 s (2.4 GHz) and 2.33 s (5 GHz, 18 results). Fresh connected results incorrectly aged by about 976 ms per second of uptime. Pass 3 converts continuous ticks to nanoseconds and subtracts BSS age for extended replies.",
-  "The operator subsequently confirmed saved-network auto-join on boot and wake. The original retry capture alone does not establish the cause. Host regressions cover queued scan completion, a directed 42-frequency request and rejection above the 64-frequency limit."]
+  "The operator subsequently confirmed saved-network auto-join on boot and wake. The original retry capture alone does not establish the cause. Host regressions cover queued scan completion, a directed 42-frequency request and rejection above the 64-frequency limit.",
+  "Owner-reported muyu BT01 first boot 2026-12-29, revision unavailable. Wi-Fi remained at 1200.9 Mbps with zero errors. kern.unixnu_bt mode=1 state=2 stage=7 error=0 cleanup=0 owners=3 powered=1 baud=3200000 product=19 soc=40170200 rom=200 patch=43fb pins=3c firmware_mask=3 tlv_sent=1134 tlv_acks=41 tlv_status=0 tx=282168 rx=1103 timeouts=0 line_errors=0 dma_errors=0.",
+  "Owner reports BT02 hardware verified on muyu with BlueTool, bluetoothd, QcaBTType0.dylib, /dev/cu.BLTH and A2DP/HID/HFP/LEA, zero errors and concurrent Wi-Fi 7 above 1080 Mbps. Revision unavailable.",
+  "BT02 host build for macOS 27.3 with --device muyu preserved 156 daemon entitlements. The 25-entry addon passed signature and trust checks for all seven Mach-Os, including the three new binaries."]
 completion = ["Reconnect to the saved network with DHCP after cold boot and wake without opening the Wi-Fi menu."]
-limits = ["No revision-tagged hardware trace for the later auto-join result. No claim of 6 GHz, MLO or Bluetooth support."]
+limits = ["No revision-tagged hardware trace for the later auto-join result. 6 GHz and MLO remain unverified on muyu."]
 next_action = ["Collect redacted scan ages, candidate counts and DHCP times across cold boots and wake cycles."]
 evidence = [
   { kind = "source", reference = "package/WifiNet.cpp", result = "Scan, beacon cache and current network use the same continuous-nanosecond timestamp path." },
@@ -270,18 +274,24 @@ evidence = [
 
 [[area]]
 id = "audio"
-status = "planned"
+status = "implemented"
 components = []
-paths = ["board.toml", "tools/muyu-audio/**"]
-inputs = ["muyu: four AW88261 speaker amplifiers and stock routing information."]
-configuration = ["The ADT product node keeps the audio routing properties of the OS identity only."]
-procedure = ["Compare the default speaker route and corner control names with tools/muyu-audio/check_speakers.py using matching local ODM files.",
-             "Map the speaker routes and reset lines against the stock device tree before applying any amplifier settings."]
-findings = ["muyu: OS identity properties alone do not establish AW88261 or ADSP playback."]
-completion = ["Verify calibrated playback on each speaker and clean mute across sleep and wake."]
-limits = ["The speaker path is untested."]
-next_action = ["Identify per-channel calibration inputs and trace the ADSP route to each amplifier."]
-evidence = []
+paths = ["board.toml", "tools/muyu-audio/**", "hal/**", "package/*Audio*", "package/MuyuAw88261.*", "scripts/gen-muyu-aw88261.py", "package/WcnPower.*", "scripts/check-wcn-power.py"]
+inputs = ["muyu SM8635, owner AW88261 ACF, four amplifiers on QUP1 SE3, ADSP AudioReach and L7B."]
+configuration = ["adsp=2 enables silent probe. The TDM-LPAIF_VA-RX-PRIMARY sink uses four 32-bit slots at 48 kHz. The HAL exposes stereo output only."]
+procedure = ["Run tools/muyu-audio/run.sh, python3 scripts/check-wcn-power.py and hal/build.sh.",
+             "Read sysctl -n kern.unixnu_audio before playback, while playing at low volume, after stopping and after sleep."]
+findings = ["Owner subsequently confirmed quad AW88261 speaker playback on muyu. Revision unavailable.",
+            "Owner-supplied Phase 2B first boot on muyu, 2026-12-29, build revision unavailable. ADSP/SPF and both TDM graphs opened. All four AW88261 IDs and EFUSE calibration readbacks matched. The explicit QAIF clock command failed before any DMA. The DSP reply status was not captured.",
+            "On the later BT01 boot the owner reported adsp_stage=13 adsp_err=0 glink=0 spf=0 worker_stage=10 worker_err=-12 l7b=-5 before amplifier detection. The host test reproduced EIO by failing a redundant L7B vote. Reuse of an acknowledged 1800 mV vote passed concurrent acquisition tests. The device failure mechanism and fix still need confirmation.",
+            "adsp_stage=13 adsp_err=0 glink=1 spf=1 worker_stage=13 worker_err=-15 l7b=1 ack=f ids=2113/2113/2113/2113 configured=f calibrated=f smmu=3 prm=3 tdm_hz=0 graph_open=3 mapped=1 pll=0 sysst_valid=0 sysst=0000/0000/0000/0000 fault=0 mute=f dma_submitted=0 dma_completed=0 dma_timeouts=0 dma_underruns=0 write_status=0 cleanup_err=0 service=0"]
+completion = ["Verify silent DMA, service publication, each speaker, system volume, clean mute on stop and sleep, and restart on actual hardware."]
+limits = ["Sustained DMA, individual corner routing and acoustic safety need separate evidence. Gain is capped at 24 dB attenuation. No stock speaker protection algorithm or microphone."]
+next_action = ["Check l7b=1 and ack=f with owners=3, then service=1, worker_stage=17, tdm_clk_status=2, mute=f and eight completed zero writes before any playback."]
+evidence = [
+  { kind = "source", reference = "package/UkeAudioProbe.cpp", result = "The worker checks graph prepare/start, silent DMA, clock presence and sleep notification registration before publishing ShengAudio." },
+  { kind = "source", reference = "tools/muyu-audio/README.md", result = "Clock source comparison, telemetry and host verification procedure." },
+]
 
 [[area]]
 id = "power"
@@ -354,6 +364,7 @@ configuration = ["panic_screen true with the vendored Font.h; boot-progress=2 fo
   "UKE MEM counters (gUkeMemStatusGuid) and the previous panic line on the menu."]
 procedure = ["Boot with boot-progress=2 and read the menu status, then the kernel log."]
 findings = ["muyu 12 GB: disable the legacy high-bank marker mapping because its physical page is managed by XNU. Keep the regular last-log path separate.",
+  "Owner-reported muyu BT01 boot 2026-12-29, revision unavailable. AppleKeyStore registered with NativeKeyStoreEvents=Yes and KeyOperationsAvailable=Yes, and all desktop widgets displayed. The owner subsequently confirmed ClassC on hardware.",
   "The panic screen, ramoops print and the last-panic line work; the jetsam OOM vs corpse messages are distinguished in the log.",
   "The migration's own diagnostics: from-scratch kernel builds and the ADT baseline diff run on the host."]
 completion = ["Failures leave a readable panic line on screen and in the log."]
@@ -400,4 +411,24 @@ evidence = [
   { kind = "host", reference = "board.toml", result = "the pinned kernelcache.release.mac17g (sha256 697e01d6…) decompresses to a Mach-O with cputype 0x0100000c, subtype 0xc0000002 - CPU_SUBTYPE_ARM64E with the PTRAUTH ABI flag - so board.toml can only resolve an arm64e profile", command = "python3 -c 'import struct; d=open(path, \"rb\").read(32); print(hex(struct.unpack_from(\"<I\", d, 8)[0]))'", revision = "c2b06127ee439d8fbc9f59ced40061a373ff064a" },
   { kind = "device", reference = "docs/STATE.md", result = "requirement 3 at EL1, indirect only: the arm64e kernel executes at EL1 far enough to format and print a platform-error panic with its esr, far and pc (b127: esr 0x96000010, pc 0xfffffff00c0321e4 = _uke_gic_arm_cpu+0x2c0). This is not the requirement's acceptance test and is recorded as unverified for it", command = "fastboot boot work/flash/boot-round-b127-noufslog.img", revision = "63b8618b4d95e2c7d2c8821eab174a234e2d260d" },
   { kind = "source", reference = "docs/PROBLEMS.md", result = "the per-requirement status this area states: rows 1-2 supply the EL1 execution evidence, row 10 the arm64e authenticated-pointer stub, and the missing APGAKey write plus the missing EL1 PACIA/AUTIA round trip are carried as unverified rather than as results" },
+]
+
+[[area]]
+id = "iris-video"
+status = "implemented"
+components = []
+paths = ["drivers/QcomIris/**", "package/UkeVideoProbe.cpp", "package/VideoToolboxProbe.cpp", "package/UkeDpu9Sysctl.c", "scripts/stage-iris-firmware.py", "package/tests/muyu_iris_vt_probe.m", "package/tests/test_iris_power.py"]
+inputs = ["SM8635 Cliffs Iris 3.3, two pipes, owner vpu30_2v.mbn pinned in proprietary-files.txt."]
+configuration = ["macOS 27.3 arm64e. iris=1 for PAS/HFI startup and shutdown, iris=2 for decode after self-test."]
+procedure = ["Stage the owner image, run the host checks and inspect kern.unixnu_iris on each boot. Run iris-vt-probe in mode 2."]
+findings = [
+  "Ten sanitized Iris host suites and the clock/SMMU model passed. Kernel objects compiled. The signed arm64 probe decoded one synthetic frame per codec using hardware on the development Mac.",
+  "Reported on muyu before the fix, iris=1 reached stage=8 err=0 pas_status=0 hfi_ready=1 fw_booted=1 irq_count=3 worker_count=3 vt_published=0 power_state=0. BT02, four AW88261 speakers and Wi-Fi 7 also booted. The panel went black after shutdown with presents=1188, UBWC ready=0 and zero dec, mdss144, ctrl2 and pred registers.",
+  "The host regression reproduced release of mxc.lvl, mmcx.lvl, MM1 and CN0. Retaining the Video votes passed three power cycles."
+]
+completion = ["Verify display continuity through Iris shutdown on muyu, then hardware H.264, HEVC, Main10 and AV1 with growing Iris counters."]
+limits = ["Display continuity and idle power with retained votes have not been tested on muyu."]
+next_action = ["Run python3 package/tests/test_iris_power.py. On the next hardware build check the panel and kern.unixnu_dpu9_ubwc_diag after iris=1 reaches power_state=0 and after iris=2 session close."]
+evidence = [
+  { kind = "source", reference = "drivers/QcomIris/README.md", result = "Board resources, firmware staging, upstream changes and mode checks documented." },
 ]

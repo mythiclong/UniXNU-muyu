@@ -9,6 +9,16 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+/* Private live-table instance. MAIR0=0xff44 leaves index 2 as Device-nGnRnE.
+ * Keep the original kit and its NC/WB-only range validation for every other driver. */
+enum { ArmSmmu4KDevice = 2 };
+#define ArmSmmu4KLivePrepare QcomIrisLivePrepare
+#define ArmSmmu4KLiveAudit QcomIrisLiveAudit
+#define ArmSmmu4KLiveAuditContext QcomIrisLiveAuditContext
+#define ArmSmmu4KLiveUpdate QcomIrisLiveUpdate
+#define ArmSmmu4KLiveUpdateContextBatch QcomIrisLiveUpdateContextBatch
+#define ArmSmmu4KLiveMapContextBatchExclusive QcomIrisLiveMapContextBatchExclusive
+#define ArmSmmu4KLiveUpdateContext QcomIrisLiveUpdateContext
 #include "ArmSmmu4KLive.h"
 #include "QcomIrisIova.h"
 #ifdef __cplusplus

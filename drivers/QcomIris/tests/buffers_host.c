@@ -13,8 +13,8 @@ static struct qcom_iris_buffer_query decoder(enum qcom_iris_codec codec, uint32_
     q.dst_width = (w + 127) & ~127u; q.dst_height = (h + 31) & ~31u;
     q.crop_width = w; q.crop_height = h;
     q.output_min_count = 4;
-    q.num_vpp_pipe = 4;
-    q.max_mbpf = (8192 * 4352) / 256;
+    q.num_vpp_pipe = 2;
+    q.max_mbpf = QcomIrisMaxMbpf;
     q.stage = 2;
     return q;
 }
@@ -37,16 +37,26 @@ int main(void)
     assert(qcom_iris_buffer_size(&q, QcomIrisBufOutput) == 1536u * (2304 + 1152));
     const enum qcom_iris_buffer dec_internal[] = {QcomIrisBufBin, QcomIrisBufComv, QcomIrisBufNonComv, QcomIrisBufLine,
                                                   QcomIrisBufPersist, QcomIrisBufDpb};
-    for (unsigned c = 0; c < 3; ++c) {
+    for (unsigned c = 0; c < 4; ++c) {
         q = decoder((enum qcom_iris_codec)c, 3840, 2160);
         for (unsigned i = 0; i < sizeof dec_internal / sizeof dec_internal[0]; ++i) {
             const uint32_t size = qcom_iris_buffer_size(&q, dec_internal[i]);
-            /* VP9 has no COMV or NON_COMV on VPU 3 (mainline sizes them for H.264 and HEVC only); every other entry is sized */
-            if (!(c == QcomIrisCodecVp9 && (dec_internal[i] == QcomIrisBufComv || dec_internal[i] == QcomIrisBufNonComv))) assert(size);
+            /* VP9 has no COMV or NON_COMV on VPU 3; AV1 has no NON_COMV (uses PARTIAL instead). */
+            if (!(c == QcomIrisCodecVp9 && (dec_internal[i] == QcomIrisBufComv || dec_internal[i] == QcomIrisBufNonComv)) &&
+                !(c == QcomIrisCodecAv1 && dec_internal[i] == QcomIrisBufNonComv)) assert(size);
             printf("dec codec %u 3840x2160 buffer %u: %u bytes, count %u\n", c, dec_internal[i], size,
                    qcom_iris_buffer_count(&q, dec_internal[i]));
         }
+        if (c == QcomIrisCodecAv1) {
+            const uint32_t partial = qcom_iris_buffer_size(&q, QcomIrisBufPartial);
+            assert(partial);
+            printf("dec codec %u 3840x2160 partial: %u bytes, count %u\n", c, partial,
+                   qcom_iris_buffer_count(&q, QcomIrisBufPartial));
+        }
     }
+    q = decoder(QcomIrisCodecAv1, 1280, 720);
+    assert(qcom_iris_buffer_count(&q, QcomIrisBufOutput) >= 4);
+    assert(qcom_iris_buffer_size(&q, QcomIrisBufInput) == 256u * 144 * 256 * 3 / 2);
     q = decoder(QcomIrisCodecH264, 1280, 720);
     assert(qcom_iris_buffer_count(&q, QcomIrisBufOutput) == 4);
     q.fw_min_count = 21;

@@ -77,5 +77,14 @@ int main()
     data[9] = 0x1f;
     assert(!plistString(data, keySize, name, sizeof name));
     hevcConfiguration();
+    uint8_t atom[] = {0,0,0,15, 'a','v','1','C', 0x81,0,0x4c,0, 0x0a,1,0};
+    ImageDescription av1 = {cc("av01"), 640, 480, atom, sizeof atom};
+    DecoderConfiguration cfg;
+    uint8_t prefix[3];
+    assert(!decoderConfiguration(av1, prefix, 2, cfg));
+    assert(decoderConfiguration(av1, prefix, sizeof prefix, cfg));
+    assert(cfg.tenBit && !cfg.nalLength && cfg.size == 3 && !memcmp(prefix, atom + 12, 3));
+    atom[8] = 0x80;
+    assert(!decoderConfiguration(av1, prefix, sizeof prefix, cfg));
     puts("wire: 24A446 encoder properties and HEVC configuration with SEI passed");
 }

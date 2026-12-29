@@ -45,7 +45,7 @@ static int power_on(struct qcom_iris_core *c)
 static int power_off(struct qcom_iris_core *c)
 {
     if (!c->powered) return 0;
-    qcom_iris_vpu3_power_off_hardware(&c->vpu, c->num_vpp_pipe);
+    const bool idle = qcom_iris_vpu3_power_off_hardware(&c->vpu, c->num_vpp_pipe);
     int ret = c->ops->power_off_hardware(c->ops->context);
     if (!ret) ret = c->ops->power_off_controller(c->ops->context);
     if (ret) {
@@ -54,6 +54,7 @@ static int power_off(struct qcom_iris_core *c)
     }
     c->powered = false;
     if (!qcom_iris_vpu_watchdog(c->intr_status)) c->ops->disable_irq(c->ops->context);
+    if (!idle) {c->state = QcomIrisCoreError; return -ETIMEDOUT;}
     return 0;
 }
 
@@ -74,6 +75,7 @@ static int boot(struct qcom_iris_core *c)
     uint32_t status = 0;
     const int ret = qcom_iris_vpu_boot(&c->vpu, c->queues.device_addr, qcom_iris_uc_region_size(), c->sfr_device_addr, &status);
     if (ret) {note(c, ret == -1 ? "iris: firmware rejected the UC region" : "iris: firmware did not boot"); return -ETIMEDOUT;}
+    c->fw_booted = true;
     return c->ops->set_hwmode(c->ops->context);
 }
 

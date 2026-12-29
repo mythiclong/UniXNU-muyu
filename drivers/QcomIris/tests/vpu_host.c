@@ -9,12 +9,13 @@
 
 static uint32_t regs[0xf0000 / 4];
 static int boot_reply;   /* the CTRL_STATUS the firmware reports after CTRL_INIT */
-static unsigned delays;
+static unsigned delays, denied;
 static uint32_t rd(void *c, uint32_t o)
 {
     (void)c;
     assert(o < sizeof regs && !(o & 3));
     if (o == 0xa004c && regs[0xa0048 / 4]) regs[o / 4] = (uint32_t)boot_reply;
+    if (o == 0xe0004 && denied) { --denied; return 6; }
     if (o == 0xe0004 || o == 0xb0060) regs[o / 4] |= 1;   /* LPI handshakes done */
     if (o == 0x1f004) regs[o / 4] = regs[0x1f000 / 4] ? 3 : 0;   /* NoC reset acknowledges follow the request */
     if (o >= 0x70 && o < 0x80) regs[o / 4] = 0x400000;          /* pipes idle */
@@ -59,9 +60,13 @@ int main(void)
 
     regs[0xb0080 / 4] = 2;   /* hardware powered */
     regs[0xb0088 / 4] = 5;
-    qcom_iris_vpu3_power_off_hardware(&io, 4);
+    denied = 2000;
+    assert(!qcom_iris_vpu3_power_off_hardware(&io, 2) && regs[0xe0000 / 4] == 0);
+    denied = 2;
+    assert(qcom_iris_vpu3_power_off_hardware(&io, 2) && !denied && regs[0xe0000 / 4] == 0);
+    assert(!regs[0x78 / 4] && !regs[0x7c / 4]);
     assert(regs[0xb0088 / 4] == 0 && regs[0x1f000 / 4] == 0 && regs[0xa0160 / 4] == 0);
-    qcom_iris_vpu_power_off_controller(&io);
+    assert(qcom_iris_vpu_power_off_controller(&io));
     assert(regs[0xa0168 / 4] == 3 && regs[0xb005c / 4] == 1 && regs[0xc0014 / 4] == 0 && regs[0xc0018 / 4] == 0);
     printf("vpu: preset, boot, doorbell, interrupt clear, watchdog, power collapse checks, power-off: ok\n");
     return 0;

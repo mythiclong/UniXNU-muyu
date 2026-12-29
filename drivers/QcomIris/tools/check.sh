@@ -10,6 +10,7 @@ iris="$root/deps/linux/drivers/media/platform/qcom/iris"
 # The SMMU table kit of the UniXNU repository checked out next to this board repository (kit: in a test's sources).
 kit=${ARM_SMMU_4K_DIR:-$root/../../../UniXNU/kits/ArmSmmu4K}
 [ -f "$kit/ArmSmmu4KLive.h" ] || { echo "ArmSmmu4K kit missing: $kit (set ARM_SMMU_4K_DIR)" >&2; exit 1; }
+patch -s -o "$out/IrisLive.c" "$kit/ArmSmmu4KLive.c" < "$root/tools/iris-live.patch"
 flags="-std=gnu11 -O1 -g -Wall -Werror -fsanitize=address,undefined -I$root/shim -I$root/include -I$iris -I$kit"
 clang $flags "$iris/iris_vpu_buffer.c" "$root/src/IrisBuffers.c" "$root/tests/buffers_host.c" -o "$out/buffers"
 "$out/buffers"
@@ -19,7 +20,7 @@ for test in "$root"/tests/*_host.c; do
     extra=$(sed -n 's#^/\* sources: \(.*\) \*/$#\1#p' "$test")
     sources=""
     for s in $extra; do
-        case $s in kit:*) sources="$sources $kit/${s#kit:}" ;; *) sources="$sources $root/$s" ;; esac
+        case $s in kit:ArmSmmu4KLive.c) sources="$sources $out/IrisLive.c" ;; kit:*) sources="$sources $kit/${s#kit:}" ;; *) sources="$sources $root/$s" ;; esac
     done
     clang $flags -I"$root/src" $sources "$test" -o "$out/$name"
     "$out/$name"

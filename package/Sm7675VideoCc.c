@@ -256,12 +256,7 @@ bool sm7675_video_cc_controller_on(const struct sm7675_video_cc_io *io, struct s
     if (!io || !s || !s->configured) return false;
     if (s->controller_on) return true;
     if (!gdsc_on(io, Mvs0cGdscr)) return fail(s, Sm7675VideoStepMvs0cGdsc, rd(io, Sm7675VideoCc, Mvs0cGdscr + GDSC_CFG));
-    if (!checked_update(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, CBCR_ARES, CBCR_ARES) ||
-        !checked_update(io, Sm7675VideoCc, Mvs0cCbcr, CBCR_ARES, CBCR_ARES))
-        return fail(s, Sm7675VideoStepReset, rd(io, Sm7675VideoCc, Mvs0cCbcr));
-    io->delay_us(io->context, 1000);
-    if (!checked_update(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, CBCR_ARES, 0) ||
-        !checked_update(io, Sm7675VideoCc, Mvs0cCbcr, CBCR_ARES, 0))
+    if (!sm7675_video_cc_reset_controller(io))
         return fail(s, Sm7675VideoStepReset, rd(io, Sm7675VideoCc, Mvs0cCbcr));
     if (!branch(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, true, true, true))
         return fail(s, Sm7675VideoStepAxiClock, rd(io, Sm7675VideoGcc, GccVideoAxi0Cbcr));
@@ -306,15 +301,14 @@ bool sm7675_video_cc_hardware_off(const struct sm7675_video_cc_io *io, struct sm
 
 bool sm7675_video_cc_reset_controller(const struct sm7675_video_cc_io *io)
 {
-    const uint32_t retain = (1u << 14) | (1u << 13);
-    if (!checked_update(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, CBCR_ARES, CBCR_ARES) ||
-        !checked_update(io, Sm7675VideoCc, Mvs0Cbcr, CBCR_ARES, CBCR_ARES) ||
-        !checked_update(io, Sm7675VideoCc, Mvs0cCbcr, retain, retain) ||
+    /* sm8650_clk_reset_table on SM8635: reset bus then core. Both
+     * qcom_reset_map entries specify 1000 us. XO is a separate reset. */
+    if (!checked_update(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, CBCR_ARES, CBCR_ARES)) return false;
+    io->delay_us(io->context, 1000);
+    if (!checked_update(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, CBCR_ARES, 0) ||
         !checked_update(io, Sm7675VideoCc, Mvs0cCbcr, CBCR_ARES, CBCR_ARES)) return false;
-    io->delay_us(io->context, 400);
-    return checked_update(io, Sm7675VideoCc, Mvs0Cbcr, CBCR_ARES, 0) &&
-           checked_update(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, CBCR_ARES, 0) &&
-           checked_update(io, Sm7675VideoCc, Mvs0cCbcr, CBCR_ARES, 0);
+    io->delay_us(io->context, 1000);
+    return checked_update(io, Sm7675VideoCc, Mvs0cCbcr, CBCR_ARES, 0);
 }
 
 bool sm7675_video_cc_xo_reset(const struct sm7675_video_cc_io *io, bool asserted)
@@ -327,11 +321,12 @@ bool sm7675_video_cc_controller_off(const struct sm7675_video_cc_io *io, struct 
     if (s->hardware_on) return false;
     if (!s->controller_on) return true;
     if (!branch(io, Sm7675VideoCc, Mvs0cCbcr, false, false, false) ||
-        !branch(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, false, true, true) ||
         !rcg_shared_set(io, Mvs0Rcg, 0))
         return fail(s, Sm7675VideoStepPowerOff, rd(io, Sm7675VideoCc, Mvs0Rcg));
     pll_disable(io, Pll0);
     if (!gdsc_off(io, Mvs0cGdscr)) return fail(s, Sm7675VideoStepPowerOff, rd(io, Sm7675VideoCc, Mvs0cGdscr));
+    if (!branch(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, false, true, true))
+        return fail(s, Sm7675VideoStepPowerOff, rd(io, Sm7675VideoGcc, GccVideoAxi0Cbcr));
     s->controller_on = false;
     return true;
 }

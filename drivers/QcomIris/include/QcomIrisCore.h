@@ -59,7 +59,7 @@ struct qcom_iris_core {
     uint32_t sfr_device_addr;
     unsigned num_vpp_pipe;
     enum qcom_iris_core_state state;
-    bool powered, suspended;
+    bool powered, suspended, fw_booted;
     unsigned usage;                   /* runtime PM usage count */
     uint64_t last_busy_ms;
     uint32_t intr_status;

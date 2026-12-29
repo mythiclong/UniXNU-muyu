@@ -32,7 +32,7 @@ enum : uint32_t {
     CidMinBuffersForCapture = 0x00980927, CidDisplayDelay = 0x00990b8d, CidDisplayDelayEnable = 0x00990b8e,
     DecCmdStart = 0, DecCmdStop = 1,
     EvtError = 0, EvtDqbuf = 1, EvtEvent = 2,
-    FourccH264 = 0x34363248, FourccHevc = 0x43564548, FourccVp9 = 0x30395056, FourccNv12 = 0x3231564e, FourccP010 = 0x30313050,
+    FourccH264 = 0x34363248, FourccHevc = 0x43564548, FourccVp9 = 0x30395056, FourccAv1 = 0x31305641, FourccNv12 = 0x3231564e, FourccP010 = 0x30313050,
     FrmsizeStepwise = 3,
 };
 /* Linux errno values, as the ioctls return them. */
@@ -58,10 +58,10 @@ struct V4l2Format {   /* struct v4l2_format with v4l2_pix_format_mplane */
 static_assert(sizeof(V4l2Format) == 208, "v4l2_format");
 
 constexpr unsigned MaxSessions = 8, MaxInputs = 8, MaxCaptures = 32, RingSize = 256;
-// Uke Cliffs codec limits: up to 4096 on either axis and 34560 macroblocks
+// SM8635 Cliffs codec limits: 4096 on either axis and 34816 macroblocks
 // per frame, independently of orientation.
-constexpr uint32_t MinDecoderDimension = 96, MaxDecoderDimension = 4096;
-constexpr uint32_t MaxDecoderMacroblocks = 34560;
+constexpr uint32_t MinDecoderDimension = 96, MaxDecoderDimension = QcomIrisMaxDimension;
+constexpr uint32_t MaxDecoderMacroblocks = QcomIrisMaxMbpf;
 
 enum class SlotOwner : uint8_t { Client, Pending, Firmware };
 
@@ -94,17 +94,23 @@ struct Note {   /* what the event thread hands to the sink */
     uint32_t event;
 };
 
-Media gTable[MaxSessions];
+/* Allocated under the device lock on first open. The event thread lives across closes
+ * and can sleep on &gStorage even before the first session exists. */
+struct MediaStorage {
+    Media table[MaxSessions];
+    Note ring[RingSize];
+    uint32_t head, tail;
+};
+MediaStorage *gStorage;
 uint32_t gNextId = 1;
-Note gRing[RingSize];
-uint32_t gHead, gTail;          /* under the device's lock */
 bool gThreadStarted;
 struct Sink {void (*call)(void *, const uint8_t *, uint32_t); void *context;};
 Sink gSinks[IrisMediaDevices];
 
 IOLock *lock() { return QcomIrisDeviceLock(); }
 Media *find(uint32_t id) {
-    for (Media &m : gTable) if (m.used && m.id == id) return &m;
+    if (!gStorage) return nullptr;
+    for (Media &m : gStorage->table) if (m.used && m.id == id) return &m;
     return nullptr;
 }
 Media *ofIris(struct qcom_iris_session *is) {
@@ -122,14 +128,14 @@ void cacheSync(IOMemoryDescriptor *memory, uint64_t length) {
 
 /* The lock held: a note for the event thread. A full ring drops the note and fails the session, which the client then closes. */
 void note(const Note &n) {
-    if (gHead - gTail >= RingSize) {
+    if (gStorage->head - gStorage->tail >= RingSize) {
         Media *m = find(n.session);
         if (m) m->failed = true;
         iris_media_stats[6] = iris_media_stats[6] + 1;
         return;
     }
-    gRing[gHead++ % RingSize] = n;
-    IOLockWakeup(lock(), &gRing, true);
+    gStorage->ring[gStorage->head++ % RingSize] = n;
+    IOLockWakeup(lock(), &gStorage, true);
 }
 void noteEvent(Media *m, uint32_t kind, uint32_t event) {
     Note n = {};
@@ -150,8 +156,8 @@ void eventThread(void *, wait_result_t) {
     IOLock *l = lock();
     IOLockLock(l);
     for (;;) {
-        while (gHead == gTail) IOLockSleep(l, &gRing, THREAD_UNINT);
-        const Note n = gRing[gTail++ % RingSize];
+        while (!gStorage || gStorage->head == gStorage->tail) IOLockSleep(l, &gStorage, THREAD_UNINT);
+        const Note n = gStorage->ring[gStorage->tail++ % RingSize];
         const Sink sink = gSinks[n.device];
         IOLockUnlock(l);
         if (sink.call) {
@@ -192,7 +198,7 @@ void outputDone(void *, struct qcom_iris_session *is, const struct qcom_iris_fra
         cacheSync(slot.memory, uint64_t(f->data_offset) + f->data_size);
     if (f->keyframe) flags |= BufFlagKeyframe;
     if (f->last) flags |= BufFlagLast;
-    if (f->data_size && !invalid && !f->error) {
+    if (f->data_size && !f->noshow && !invalid && !f->error) {
         ++m->completed;
         iris_media_stats[11] = iris_media_stats[11] + 1;
     }
@@ -201,7 +207,7 @@ void outputDone(void *, struct qcom_iris_session *is, const struct qcom_iris_fra
         m->draining = false;
         m->eos = true;
     }
-    noteBuffer(m, TypeCaptureMplane, f->index, slot, invalid ? 0 : f->data_size, flags, f->timestamp, f->data_offset);
+    noteBuffer(m, TypeCaptureMplane, f->index, slot, invalid || f->noshow ? 0 : f->data_size, flags, f->timestamp, f->data_offset);
     if (f->last && m->eos) { m->eos = false; noteEvent(m, EvtEvent, EventEos); }
 }
 void settingsChange(void *, struct qcom_iris_session *is, const struct qcom_iris_stream_info *info) {
@@ -337,6 +343,7 @@ int setFormat(Media *m, V4l2Format *f) {
     if (f->pixelformat == FourccH264) m->codec = QcomIrisCodecH264;
     else if (f->pixelformat == FourccHevc) m->codec = QcomIrisCodecHevc;
     else if (f->pixelformat == FourccVp9) m->codec = QcomIrisCodecVp9;
+    else if (f->pixelformat == FourccAv1) m->codec = QcomIrisCodecAv1;
     else return Einval;
     if (!iris_media_decoder_supports_size(f->width, f->height)) return Einval;
     m->codecSet = true;
@@ -372,7 +379,8 @@ int getFormat(Media *m, V4l2Format *f) {
     if (type == TypeOutputMplane) {
         if (!m->codecSet) return Einval;
         f->width = m->width; f->height = m->height;
-        f->pixelformat = m->codec == QcomIrisCodecH264 ? FourccH264 : m->codec == QcomIrisCodecHevc ? FourccHevc : FourccVp9;
+        f->pixelformat = m->codec == QcomIrisCodecH264 ? FourccH264 : m->codec == QcomIrisCodecHevc ? FourccHevc :
+                         m->codec == QcomIrisCodecVp9 ? FourccVp9 : FourccAv1;
         f->planes[0].sizeimage = m->inSize;
         return 0;
     }
@@ -479,9 +487,11 @@ int getControl(Media *m, uint32_t *control) {   /* struct v4l2_control: id, valu
     return 0;
 }
 /* V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE with a delay of 0: the pictures in decode order, each as soon as it is decoded
- * (H.264 and HEVC, before the input streams). Any other delay is the firmware's own: display order. */
+ * (before the input streams). Any other delay is the firmware's own: display order. */
 int setControl(Media *m, uint32_t *control) {   /* struct v4l2_control: id, value */
-    if (m->encoder || !m->opened || m->inputOn || (m->codec != QcomIrisCodecH264 && m->codec != QcomIrisCodecHevc)) return Einval;
+    if (m->encoder || !m->opened || m->inputOn ||
+        (m->codec != QcomIrisCodecH264 && m->codec != QcomIrisCodecHevc &&
+         m->codec != QcomIrisCodecVp9 && m->codec != QcomIrisCodecAv1)) return Einval;
     if (control[0] == CidDisplayDelayEnable) m->delayEnabled = control[1] != 0;
     else if (control[0] == CidDisplayDelay) m->delay = control[1];
     else return Einval;
@@ -489,7 +499,7 @@ int setControl(Media *m, uint32_t *control) {   /* struct v4l2_control: id, valu
 }
 int enumFramesizes(uint32_t *sizes) {   /* struct v4l2_frmsizeenum: index, pixel_format, type, stepwise (6), reserved */
     if (sizes[0]) return Einval;
-    if (sizes[1] != FourccH264 && sizes[1] != FourccHevc && sizes[1] != FourccVp9) return Einval;
+    if (sizes[1] != FourccH264 && sizes[1] != FourccHevc && sizes[1] != FourccVp9 && sizes[1] != FourccAv1) return Einval;
     sizes[2] = FrmsizeStepwise;
     // Stepwise enumeration describes the individual dimensions. S_FMT
     // checks their combined macroblock count.
@@ -528,8 +538,15 @@ void iris_media_set_sink(unsigned device, void (*sink)(void *, const uint8_t *, 
 int iris_media_open(unsigned device, uint32_t *session) {
     if (!iris_media_is_up(device) || !session) return Enodev;
     IOLockLock(lock());
+    if (!gStorage) {
+        gStorage = static_cast<MediaStorage *>(IOMallocZero(sizeof *gStorage));
+        if (!gStorage) {
+            IOLockUnlock(lock());
+            return Enomem;
+        }
+    }
     Media *m = nullptr;
-    for (Media &candidate : gTable) if (!candidate.used) { m = &candidate; break; }
+    for (Media &candidate : gStorage->table) if (!candidate.used) { m = &candidate; break; }
     if (m) {
         memset(m, 0, sizeof *m);
         m->used = true;

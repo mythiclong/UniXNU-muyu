@@ -54,6 +54,8 @@ static void wr(void *p, enum sm7675_video_cc_window w, uint32_t offset, uint32_t
     uint32_t *r = reg(m, w, offset);
     if (w == Sm7675VideoCc && (offset == 0x8064 || offset == 0x80b8 || offset == 0x804c || offset == 0x80a4) && m->ordered < 64)
         m->order[m->ordered++] = offset | (value & 1) << 31;
+    if (w == Sm7675VideoCc && offset == 0x80b8) assert(!(value & 4));
+    if (w == Sm7675VideoCc && offset == 0x8064 && (value & 4)) assert(!(m->gcc[0x32018 / 4] & 4));
     if (m->stuck_reset && offset == 0x8064 && (value & 4)) value &= ~4u;
     *r = value;
     m->writes++;
@@ -97,8 +99,9 @@ static void check_power_on(void)
     assert(s.controller_on);                                   /* the core stays on while the hardware is */
     assert(sm7675_video_cc_hardware_off(&io, &s));
     assert(!(m.cc[0x80a4 / 4] & 2) && (m.cc[0x80a4 / 4] & 1) && !s.hardware_on);
+    const unsigned before = m.delays;
     assert(sm7675_video_cc_reset_controller(&io));
-    assert((m.cc[0x8064 / 4] & ((1u << 14) | (1u << 13))) == ((1u << 14) | (1u << 13)));
+    assert(m.delays == before + 2000);
     assert(!(m.cc[0x8064 / 4] & 4) && !(m.cc[0x80b8 / 4] & 4) && !(m.gcc[0x32018 / 4] & 4));
     assert(sm7675_video_cc_xo_reset(&io, true) && (m.cc[0x8124 / 4] & 4));
     assert(sm7675_video_cc_xo_reset(&io, false) && !(m.cc[0x8124 / 4] & 4));

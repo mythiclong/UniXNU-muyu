@@ -379,6 +379,16 @@ struct DecoderConfiguration {
 
 inline bool decoderConfiguration(const ImageDescription &d, uint8_t *out, uint32_t capacity, DecoderConfiguration &configuration) {
     Atom ext;
+    if (d.codec == cc("av01") || d.codec == cc("vp09")) {
+        const bool av1 = d.codec == cc("av01");
+        if (!find(d.extensions, d.extensionsSize, av1 ? cc("av1C") : cc("vpcC"), ext) ||
+            ext.size < (av1 ? 4u : 12u) || ext.body[0] != (av1 ? 0x81 : 1)) return false;
+        const uint32_t size = av1 ? ext.size - 4 : 0;
+        if (size > capacity) return false;
+        if (size) memcpy(out, ext.body + 4, size);
+        configuration = {size, 0, 0, av1 ? !!(ext.body[2] & 0x40) : (ext.body[6] >> 4) == 10};
+        return true;
+    }
     const bool hevc = d.codec == cc("hvc1") || d.codec == cc("hev1");
     if (!find(d.extensions, d.extensionsSize, hevc ? cc("hvcC") : cc("avcC"), ext) ||
         ext.size < (hevc ? 23u : 7u) || ext.body[0] != 1) return false;

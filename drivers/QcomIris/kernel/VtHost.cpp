@@ -87,7 +87,7 @@ void trace(const char *format, ...) {
 #define IOLog(...) (trace(__VA_ARGS__), IOLog(__VA_ARGS__))
 
 void failed(uint32_t stage, int32_t value) {
-    vt_host_errors = vt_host_errors + 1;
+    __atomic_fetch_add(&vt_host_errors, 1u, __ATOMIC_RELAXED);
     vt_host_error_stage = stage;
     vt_host_error_value = value;
     if (vt_host_errors < 40) IOLog("vt: stage %u failed: %d\n", stage, value);
@@ -252,16 +252,25 @@ bool surfaceWriteAccess(IOUserClient *client, uint32_t id, uint32_t selector, vo
     return status == kIOReturnSuccess;
 }
 
-bool releaseSurface(IOUserClient *client, uint32_t id) {
+bool surfaceReleaseTrap(IOUserClient *client, uint32_t id, uint32_t index) {
     // 24A446 IOSurfaceClientRelease first uses trap 4 to clear the lookup
     // entry. The creation-release external method only removes created objects.
     IOService *target = nullptr;
-    const IOExternalTrap *trap = client->getTargetAndTrapForIndex(&target, 4);
+    const IOExternalTrap *trap = client->getTargetAndTrapForIndex(&target, index);
     const IOReturn result = trap && trap->func && target
         ? (target->*trap->func)(reinterpret_cast<void *>(uintptr_t(id)), nullptr, nullptr, nullptr, nullptr, nullptr)
         : kIOReturnUnsupported;
     if (result != kIOReturnSuccess) failed(64, result);
     return result == kIOReturnSuccess;
+}
+
+bool releaseSurface(IOUserClient *client, uint32_t id) {
+    if (!client || !id || !surfaceReleaseTrap(client, id, 4)) return false;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    return surfaceReleaseTrap(client, id, 5); // macOS 27 IOSurfaceClientRelease destroys the mapping too.
+#else
+    return true;
+#endif
 }
 
 // The IOSurfaceRootUserClient the process `pid` opened itself (IOSurface.framework's), retained: the one that holds the surfaces
@@ -718,7 +727,8 @@ int queueBuffer(Session *s, V4l2Buffer &b, const Mapped &m) {
 // Each length-prefixed NAL grows by two bytes when replaced with an Annex B start code.
 int setParameterSets(Session *s, const ImageDescription &d) {
     Atom ext;
-    const uint32_t atom = d.codec == cc("avc1") ? cc("avcC") : cc("hvcC");
+    const uint32_t atom = d.codec == cc("av01") ? cc("av1C") : d.codec == cc("vp09") ? cc("vpcC") :
+                          d.codec == cc("avc1") ? cc("avcC") : cc("hvcC");
     if (!find(d.extensions, d.extensionsSize, atom, ext) || !ext.size || ext.size > OutputBytes / 2) return -12909;
     const uint32_t capacity = ext.size * 2;
     auto *prefix = static_cast<uint8_t *>(IOMallocData(capacity));
@@ -1085,7 +1095,7 @@ bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
         e.s32(cc(",err"), 0);
         e.u32(cc(",inf"), sync ? 0 : 1);
         e.uuid(cc(",uui"), buffer.uuid);
-        if (sendDemt(s, e, message, request, frame, sync)) vt_host_frames_out = vt_host_frames_out + 1;
+        if (sendDemt(s, e, message, request, frame, sync)) __atomic_fetch_add(&vt_host_frames_out, 1u, __ATOMIC_RELAXED);
         ++s->statOut;
         s->lastOutAt = mach_absolute_time();
         return true;
@@ -1138,7 +1148,7 @@ bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
     // An asynchronous frame's not waited for: the guest's answer to a Demt carries nothing this side uses (an answer no one
     // awaits is let go, see vt_host_message), and waiting for it was a round trip to the player's process for every
     // frame -- 40 ms a frame for the lock screen's (a background process), when it gave thousands of frames a second.
-    if (sendDemt(s, e, message, emit, frame, sync)) vt_host_frames_out = vt_host_frames_out + 1;
+    if (sendDemt(s, e, message, emit, frame, sync)) __atomic_fetch_add(&vt_host_frames_out, 1u, __ATOMIC_RELAXED);
     ++s->statOut;
     s->lastOutAt = mach_absolute_time();
     return false;
@@ -1922,7 +1932,7 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
             const bool replied = s->replied;
             s->awaitedRequest = 0;
             IOLockUnlock(s->lock);
-            if (replied && !error) vt_host_frames_out = vt_host_frames_out + 1;
+            if (replied && !error) __atomic_fetch_add(&vt_host_frames_out, 1u, __ATOMIC_RELAXED);
             if (!replied) failed(83, int32_t(request));
             break;
         }
@@ -2330,7 +2340,7 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     if (f.forceKeyframe) IOLog("vt: encoder sync requested for frame %lld\n", frame);
     IOLockUnlock(s->lock);
     IOLockWakeup(s->lock, &s->events, false);
-    vt_host_frames_in = vt_host_frames_in + 1;
+    __atomic_fetch_add(&vt_host_frames_in, 1u, __ATOMIC_RELAXED);
     return 0;
 }
 
@@ -2438,26 +2448,51 @@ bool hevcOffered() {
     return offered != 0;
 }
 
+bool vp9Offered() {
+    static int offered = -1;
+    if (offered < 0) {
+        int value = 0;
+        PE_parse_boot_argn("vt-vp9", &value, sizeof value);
+        offered = value != 0;
+    }
+    return offered != 0;
+}
+
+bool av1Offered() {
+    static int offered = -1;
+    if (offered < 0) {
+        int value = 1;
+        PE_parse_boot_argn("vt-av1", &value, sizeof value);
+        offered = value != 0;
+    }
+    return offered != 0;
+}
+
 void decoderList(Client *c, const Header &h) {
     Plist *p = new Plist();
     uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(4096));
     if (p && buffer) {
-        // H.264 and HEVC: what the iris media decoder takes (ENUM_FMT) and VideoToolbox can describe for it.
-        static const char *const codecs[2][3] = {
+        // H.264, HEVC, VP9, and AV1: select only the enabled Cliffs codecs.
+        static const char *const codecs[4][3] = {
             {"avc1", "com.unixnu.videodecoder.iris.avc", "UniXNU Video Decoder - AVC (iris)"},
             {"hvc1", "com.unixnu.videodecoder.iris.hevc", "UniXNU Video Decoder - HEVC (iris)"},
+            {"vp09", "com.unixnu.videodecoder.iris.vp9", "UniXNU Video Decoder - VP9 (iris)"},
+            {"av01", "com.unixnu.videodecoder.iris.av1", "UniXNU Video Decoder - AV1 (iris)"},
         };
-        int entries[2];
-        for (int i = 0; i < 2; ++i) {
-            // 24A446 registers every sample-entry type in this array.
-            const int types[] = {p->string(codecs[i][0]), i ? p->string("hev1") : 0};
-            const int keys[5] = {p->string("VTCodecType"), p->string("CMClassImplementationName"), p->string("IsPreferredInternalPlugin"),
-                                 p->string("VTRating"), p->string("CMClassImplementationID")};
-            const int values[5] = {p->array(types, i ? 2 : 1), p->string(codecs[i][2]), p->boolean(false), p->integer(400), p->string(codecs[i][1])};
-            entries[i] = p->dict(keys, values, 5);
+        int entries[4];
+        unsigned count = 0;
+        if (decoderDevice() != ~0u) {
+            const bool allow[4] = {true, hevcOffered(), vp9Offered(), av1Offered()};
+            for (int i = 0; i < 4; ++i) {
+                if (!allow[i]) continue;
+                const int types[] = {p->string(codecs[i][0]), i == 1 ? p->string("hev1") : 0};
+                const int keys[5] = {p->string("VTCodecType"), p->string("CMClassImplementationName"), p->string("IsPreferredInternalPlugin"),
+                                     p->string("VTRating"), p->string("CMClassImplementationID")};
+                const int values[5] = {p->array(types, i == 1 ? 2 : 1), p->string(codecs[i][2]), p->boolean(false), p->integer(400), p->string(codecs[i][1])};
+                entries[count++] = p->dict(keys, values, 5);
+            }
         }
-        // vt-hevc=0 leaves HEVC unlisted, and with it to VideoToolbox's own decoder.
-        const int list = p->array(entries, decoderDevice() == ~0u ? 0 : hevcOffered() ? 2 : 1);
+        const int list = p->array(entries, count);
         Writer w(buffer, 4096);
         w.header(h.type, FlagReply, h.uuid, h.request);
         w.plist(cc(",dec"), *p, list);
@@ -2521,7 +2556,7 @@ void createDecoder(Client *c, const Header &h, const uint8_t *m, uint32_t n) {
         s->next = c->sessions;
         c->sessions = s;
         IOLockUnlock(c->listLock);
-        vt_host_sessions = vt_host_sessions + 1;
+        __atomic_fetch_add(&vt_host_sessions, 1u, __ATOMIC_RELAXED);
     }
     s->codec = uint32_t(codec);
     s->encoder = encoder;
@@ -2570,8 +2605,7 @@ void pixelBufferAttributes(Session *s) {
 
 // What the decoder is not given, so that VideoToolbox decodes it in software instead: a picture outside the device's
 // size limits, or a stream that is not 4:2:0, since the CAPTURE queue is
-// NV12 alone (H.264 High 10, 4:2:2 and 4:4:4 profiles, which the codec fails frame by frame; HEVC by the hvcC's chroma format
-// and bit depths: Main 10 comes out as 8-bit NV12, which the 420v pixel buffers VideoToolbox is given want anyway).
+// linear NV12 or P010. H.264 High 10 and non-4:2:0 profiles stay with software.
 bool decodableFormat(const ImageDescription &d) {
     Atom record;
     if (find(d.extensions, d.extensionsSize, cc("avcC"), record)) {
@@ -2583,6 +2617,20 @@ bool decodableFormat(const ImageDescription &d) {
         if (record.size < 23) return false;
         const uint8_t chroma = record.body[16] & 3, lumaDepth = (record.body[17] & 7) + 8, chromaDepth = (record.body[18] & 7) + 8;
         return chroma == 1 && lumaDepth <= 10 && chromaDepth <= 10;
+    }
+    if (find(d.extensions, d.extensionsSize, cc("vpcC"), record)) {
+        if (record.size < 12 || record.body[0] != 1) return false;
+        const uint8_t profile = record.body[4], bitDepth = (record.body[6] >> 4) & 0x0f;
+        return (profile == 0 || profile == 2) && (bitDepth == 8 || bitDepth == 10);
+    }
+    if (find(d.extensions, d.extensionsSize, cc("av1C"), record)) {
+        if (record.size < 4 || (record.body[0] & 0x80) == 0) return false;
+        const uint8_t seqProfile = (record.body[1] >> 5) & 7;
+        const uint8_t twelveBit = (record.body[2] >> 5) & 1;
+        const uint8_t monochrome = (record.body[2] >> 4) & 1;
+        const uint8_t chromaSubX = (record.body[2] >> 3) & 1;
+        const uint8_t chromaSubY = (record.body[2] >> 2) & 1;
+        return seqProfile == 0 && !twelveBit && !monochrome && chromaSubX == 1 && chromaSubY == 1;
     }
     return false;
 }
@@ -2700,8 +2748,10 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     Param fds;
     ImageDescription d;
     if (!param(m, n, cc(",fds"), fds) || !imageDescription(fds.value, fds.size, d)) return -12902;
-    if (d.codec != cc("avc1") && d.codec != cc("hvc1") && d.codec != cc("hev1")) return -12906;
-    if (d.codec != cc("avc1") && !hevcOffered()) return -12906;   // not listed: VideoToolbox decodes it itself
+    if (d.codec != cc("avc1") && d.codec != cc("hvc1") && d.codec != cc("hev1") && d.codec != cc("vp09") && d.codec != cc("av01")) return -12906;
+    if ((d.codec == cc("hvc1") || d.codec == cc("hev1")) && !hevcOffered()) return -12906;
+    if (d.codec == cc("vp09") && !vp9Offered()) return -12906;
+    if (d.codec == cc("av01") && !av1Offered()) return -12906;
     if (!decodableFormat(d)) return -12910;   // kVTVideoDecoderUnsupportedDataFormatErr
     if (!iris_media_decoder_supports_size(d.width, d.height)) {
         trace("%ux%u outside Cliffs decoder limits", d.width, d.height);
@@ -2709,6 +2759,7 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     }
     teardown(s);
     if (const int error = setParameterSets(s, d)) return error;
+    s->codec = d.codec;
     s->lastInputAt = mach_absolute_time();
     int logVideo = 0;
     PE_parse_boot_argn("log-video", &logVideo, sizeof logVideo);
@@ -2728,6 +2779,9 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     auto refuse = [s](int error) { closeDevice(s); return error; };
     registerSession(s);
     s->fast = true;
+    const uint32_t v4l2Codec = d.codec == cc("avc1") ? cc("462H") :
+                               d.codec == cc("vp09") ? cc("09PV") :
+                               d.codec == cc("av01") ? cc("10VA") : cc("CVEH");
     uint32_t subscription[8] = {EventSourceChange, 0, 0, 0, 0, 0, 0, 0};
     r = ioctl(s, IocSubscribeEvent, subscription, sizeof subscription, 0);
     if (r) failed(2, r);
@@ -2737,7 +2791,7 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     f.type = TypeOutputMplane;
     f.width = d.width;
     f.height = d.height;
-    f.pixelformat = d.codec == cc("avc1") ? cc("462H") : cc("CVEH");   // V4L2_PIX_FMT_H264 'H264', _HEVC 'HEVC' (little endian)
+    f.pixelformat = v4l2Codec;   // V4L2_PIX_FMT_H264 'H264', _HEVC 'HEVC', _VP9 'VP90', _AV1 'AV01' (little endian)
     f.num_planes = 1;
     f.planes[0].sizeimage = OutputBytes;
     r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
@@ -2791,8 +2845,69 @@ int64_t presentationUs(const Atom &sbuf) {
     return value / timescale * 1000000 + value % timescale * 1000000 / timescale;
 }
 
+// Return true if an AV1 low-overhead OBU sample already carries an OBU_SEQUENCE_HEADER (type 1).
+bool av1HasSequenceHeader(const uint8_t *p, uint32_t size) {
+    uint32_t off = 0;
+    for (unsigned n = 0; n < 8 && off < size; ++n) {
+        const uint8_t hdr = p[off++];
+        if (hdr & 0x80u) return false;   // obu_forbidden_bit must be 0
+        const uint8_t obuType = (hdr >> 3) & 0x0fu;
+        const bool hasExt = (hdr & 0x04u) != 0;
+        const bool hasSize = (hdr & 0x02u) != 0;
+        if (hasExt) {
+            if (off >= size) return false;
+            ++off;
+        }
+        if (obuType == 1u) return true;   // OBU_SEQUENCE_HEADER
+        if (obuType == 3u || obuType == 6u) return false;   // frame header / frame precedes no seq header
+        if (!hasSize) return false;
+        uint64_t obuSize = 0;
+        bool done = false;
+        for (unsigned k = 0; k < 5 && off < size; ++k) {
+            const uint8_t b = p[off++];
+            obuSize |= uint64_t(b & 0x7fu) << (7u * k);
+            if ((b & 0x80u) == 0) { done = true; break; }
+        }
+        if (!done || obuSize > uint64_t(size - off)) return false;
+        off += uint32_t(obuSize);
+    }
+    return false;
+}
+
+// If an AV1 sample begins with an OBU_TEMPORAL_DELIMITER (type 2), return its byte length so
+// av1C configOBU can be inserted immediately after it (preserving canonical TU ordering).
+uint32_t av1LeadingTdLength(const uint8_t *p, uint32_t size) {
+    if (size < 2u || (p[0] & 0x80u) || ((p[0] >> 3) & 0x0fu) != 2u) return 0;
+    uint32_t off = 1u;
+    if (p[0] & 0x04u) {
+        if (off >= size) return 0;
+        ++off;
+    }
+    if ((p[0] & 0x02u) == 0u) return 0;
+    uint64_t obuSize = 0;
+    bool done = false;
+    for (unsigned k = 0; k < 5 && off < size; ++k) {
+        const uint8_t b = p[off++];
+        obuSize |= uint64_t(b & 0x7fu) << (7u * k);
+        if ((b & 0x80u) == 0u) { done = true; break; }
+    }
+    if (!done || obuSize > uint64_t(size - off)) return 0;
+    return off + uint32_t(obuSize);
+}
+
 // Whether a sample is a sync sample: its first VCL NAL unit an HEVC IRAP picture (types 16-23) or an H.264 IDR one (5).
 bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end) {
+    if (s->nalLength == 0) {
+        if (s->codec == cc("vp09")) {
+            if (p >= end || (p[0] >> 6) != 2u) return false;
+            const uint32_t profile = ((p[0] >> 5) & 1u) | (((p[0] >> 4) & 1u) << 1);
+            const uint32_t showExisting = (profile == 3u) ? ((p[0] >> 2) & 1u) : ((p[0] >> 3) & 1u);
+            if (showExisting) return false;
+            const uint32_t frameType = (profile == 3u) ? ((p[0] >> 1) & 1u) : ((p[0] >> 2) & 1u);
+            return frameType == 0;
+        }
+        return true;   // AV1 OBU: let sequence/keyframe OBUs pass conservatively
+    }
     while (uint32_t(end - p) > s->nalLength) {
         uint32_t length = 0;
         for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
@@ -2857,7 +2972,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     if (s->resync) {
         if (!sync && !(s->idleClosed && s->replayable && s->replayCount)) {
             handOverDropped(s, frame, false);
-            vt_host_frames_in = vt_host_frames_in + 1;
+            __atomic_fetch_add(&vt_host_frames_in, 1u, __ATOMIC_RELAXED);
             return 0;
         }
         if (s->idleClosed) {
@@ -2870,7 +2985,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
                     s->resumeAfter = s->lastInputAt + second;
                 }
                 handOverDropped(s, frame, false);
-                vt_host_frames_in = vt_host_frames_in + 1;
+                __atomic_fetch_add(&vt_host_frames_in, 1u, __ATOMIC_RELAXED);
                 return 0;
             }
             if (!sync) {
@@ -2889,17 +3004,37 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     if (!bytes) return -12904;
     uint32_t at = 0;
     const uint8_t start[4] = {0, 0, 0, 1};
+    uint32_t bodyOff = 0;
     if (!s->parametersSent) {
-        memcpy(bytes, s->parameterSets, s->parameterSetsSize);
-        at = s->parameterSetsSize;
+        const bool isAv1 = s->codec == cc("av01");
+        const bool skipDupSeq = isAv1 && s->parameterSetsSize &&
+                                av1HasSequenceHeader(sdat.body, sdat.size);
+        if (s->parameterSetsSize && !skipDupSeq) {
+            const uint32_t tdLen = isAv1 ? av1LeadingTdLength(sdat.body, sdat.size) : 0;
+            if (tdLen && tdLen <= capacity) {
+                memcpy(bytes, sdat.body, tdLen);
+                at = tdLen;
+                bodyOff = tdLen;
+            }
+            if (at + s->parameterSetsSize <= capacity) {
+                memcpy(bytes + at, s->parameterSets, s->parameterSetsSize);
+                at += s->parameterSetsSize;
+            }
+        }
         s->parametersSent = true;
     }
     const uint32_t prefix = at;
-    const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
+    const uint8_t *p = sdat.body + bodyOff, *end = sdat.body + sdat.size;
     // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).
     uint8_t tid = 0;
     bool vcl = !hevcSession(s);
-    while (uint32_t(end - p) > s->nalLength) {
+    if (s->nalLength == 0) {
+        const uint32_t rem = sdat.size - bodyOff;
+        if (at + rem <= capacity) {
+            memcpy(bytes + at, sdat.body + bodyOff, rem);
+            at += rem;
+        } else failed(7, int32_t(rem));
+    } else while (uint32_t(end - p) > s->nalLength) {
         uint32_t length = 0;
         for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
         p += s->nalLength;
@@ -2925,7 +3060,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         IOFree(bytes, capacity);
         handOverDropped(s, frame, false);
         vt_host_frames_skipped = vt_host_frames_skipped + 1;
-        vt_host_frames_in = vt_host_frames_in + 1;
+        __atomic_fetch_add(&vt_host_frames_in, 1u, __ATOMIC_RELAXED);
         return 0;
     }
     if (!s->decodeOrder && s->inputHead - s->inputTail >= MaxBacklog && hevcSession(s) && s->temporalLayers >= 2 && keptLayer(s) > 0 &&
@@ -2965,7 +3100,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     if (s->outstandingCount < MaxInputs) s->outstanding[s->outstandingCount++] = frame;
     IOLockUnlock(s->lock);
     IOLockWakeup(s->lock, &s->events, false);
-    vt_host_frames_in = vt_host_frames_in + 1;
+    __atomic_fetch_add(&vt_host_frames_in, 1u, __ATOMIC_RELAXED);
     return 0;
 }
 

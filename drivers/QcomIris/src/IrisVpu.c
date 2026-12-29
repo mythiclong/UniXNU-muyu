@@ -3,10 +3,6 @@
 
 /* iris_vpu_register_defines.h */
 #define VCODEC_SS_IDLE_STATUSN 0x00070u
-#define AON_MVP_NOC_RESET 0x1f000u
-#define AON_WRAPPER_MVP_NOC_RESET_REQ (AON_MVP_NOC_RESET + 0x000)
-#define AON_WRAPPER_MVP_NOC_RESET_ACK (AON_MVP_NOC_RESET + 0x004)
-#define VIDEO_NOC_RESET_REQ 3u
 #define CPU_CS 0xa0000u
 #define CPU_CS_A2HSOFTINTCLR (CPU_CS + 0x1c)
 #define CPU_CS_H2XSOFTINTEN (CPU_CS + 0x148)
@@ -122,32 +118,41 @@ bool qcom_iris_vpu_pc_wait(const struct qcom_iris_vpu_io *io)
     return poll(io, CTRL_STATUS, CTRL_STATUS_PC_READY, CTRL_STATUS_PC_READY, 250, 2500) && poll(io, WRAPPER_TZ_CPU_STATUS, 1, 1, 250, 2500);
 }
 
-void qcom_iris_vpu3_power_off_hardware(const struct qcom_iris_vpu_io *io, unsigned pipes)
+/* SM8635 iris_vpu33_power_off_hardware. An idle pipe alone is insufficient.
+ * The MVP NoC can deny the LPI request while a transfer finishes. */
+bool qcom_iris_vpu3_power_off_hardware(const struct qcom_iris_vpu_io *io, unsigned pipes)
 {
-    if (!(rd(io, WRAPPER_CORE_POWER_STATUS) & 2)) return;   /* iris_vpu3x_hw_power_collapsed */
+    if (!(rd(io, WRAPPER_CORE_POWER_STATUS) & 2)) return true;
     if (rd(io, WRAPPER_CORE_CLOCK_CONFIG)) wr(io, WRAPPER_CORE_CLOCK_CONFIG, CORE_CLK_RUN);
     for (unsigned i = 0; i < pipes; ++i)
-        if (!poll(io, VCODEC_SS_IDLE_STATUSN + 4 * i, 0x400000, 0x400000, 2000, 20000)) return;
-    wr(io, AON_WRAPPER_MVP_NOC_RESET_REQ, VIDEO_NOC_RESET_REQ);
-    if (!poll(io, AON_WRAPPER_MVP_NOC_RESET_ACK, 3, 3, 200, 2000)) return;
-    wr(io, AON_WRAPPER_MVP_NOC_RESET_REQ, 0);
-    if (!poll(io, AON_WRAPPER_MVP_NOC_RESET_ACK, 3, 0, 200, 2000)) return;
+        if (!poll(io, VCODEC_SS_IDLE_STATUSN + 4 * i, 0x400000, 0x400000, 2000, 20000)) return false;
+    for (unsigned retry = 0; retry < 1000; ++retry) {
+        wr(io, AON_WRAPPER_MVP_NOC_LPI_CONTROL, REQ_POWER_DOWN_PREP);
+        io->delay_us(io->context, 15);
+        const uint32_t status = rd(io, AON_WRAPPER_MVP_NOC_LPI_STATUS);
+        if ((status & 1) || !(status & 6)) break;
+        wr(io, AON_WRAPPER_MVP_NOC_LPI_CONTROL, 0);
+        io->delay_us(io->context, 15);
+    }
+    const bool done = poll(io, AON_WRAPPER_MVP_NOC_LPI_STATUS, 1, 1, 200, 2000);
+    wr(io, AON_WRAPPER_MVP_NOC_LPI_CONTROL, 0);
+    if (!done) return false;
     wr(io, CPU_CS_AHB_BRIDGE_SYNC_RESET, CORE_BRIDGE_SW_RESET | CORE_BRIDGE_HW_RESET_DISABLE);
     wr(io, CPU_CS_AHB_BRIDGE_SYNC_RESET, CORE_BRIDGE_HW_RESET_DISABLE);
     wr(io, CPU_CS_AHB_BRIDGE_SYNC_RESET, 0);
+    return true;
 }
 
-void qcom_iris_vpu_power_off_controller(const struct qcom_iris_vpu_io *io)
+bool qcom_iris_vpu_power_off_controller(const struct qcom_iris_vpu_io *io)
 {
     wr(io, CPU_CS_X2RPMH, MSK_SIGNAL_FROM_TENSILICA | MSK_CORE_POWER_ON);
-    wr(io, AON_WRAPPER_MVP_NOC_LPI_CONTROL, REQ_POWER_DOWN_PREP);
-    if (!poll(io, AON_WRAPPER_MVP_NOC_LPI_STATUS, 1, 1, 200, 2000)) return;
     wr(io, WRAPPER_IRIS_CPU_NOC_LPI_CONTROL, REQ_POWER_DOWN_PREP);
-    if (!poll(io, WRAPPER_IRIS_CPU_NOC_LPI_STATUS, 1, 1, 200, 2000)) return;
+    if (!poll(io, WRAPPER_IRIS_CPU_NOC_LPI_STATUS, 1, 1, 200, 2000)) return false;
     wr(io, WRAPPER_DEBUG_BRIDGE_LPI_CONTROL, 0);
-    if (!poll(io, WRAPPER_DEBUG_BRIDGE_LPI_STATUS, 0xffffffffu, 0, 200, 2000)) return;
+    if (!poll(io, WRAPPER_DEBUG_BRIDGE_LPI_STATUS, 0xffffffffu, 0, 200, 2000)) return false;
     wr(io, WRAPPER_TZ_CTL_AXI_CLOCK_CONFIG, CTL_AXI_CLK_HALT | CTL_CLK_HALT);
     wr(io, WRAPPER_TZ_QNS4PDXFIFO_RESET, RESET_HIGH);
     wr(io, WRAPPER_TZ_QNS4PDXFIFO_RESET, 0);
     wr(io, WRAPPER_TZ_CTL_AXI_CLOCK_CONFIG, 0);
+    return true;
 }

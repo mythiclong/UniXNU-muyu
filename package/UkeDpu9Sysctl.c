@@ -146,11 +146,11 @@ static int uke_gpu_ring_sysctl SYSCTL_HANDLER_ARGS {
     unsigned long long rank = samples - samples / 20;
     unsigned p = 0;
     while (p < 7 && rank > h[p]) rank -= h[p++];
-    const int extra = snprintf(buf + n, sizeof(buf) - n,
+    const int extra = snprintf(buf + n, sizeof(buf) - (size_t)n,
         " fence_p95_bucket=%s fence_hist_ms=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
         samples ? bucket[p] : "na", h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-    if (extra < 0 || (size_t)extra >= sizeof(buf) - n) return EOVERFLOW;
-    return SYSCTL_OUT(req, buf, (size_t)n + extra + 1);
+    if (extra < 0 || (size_t)extra >= sizeof(buf) - (size_t)n) return EOVERFLOW;
+    return SYSCTL_OUT(req, buf, (size_t)n + (size_t)extra + 1);
 }
 
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_ring,
@@ -173,7 +173,7 @@ static int uke_gpu_dcvs_sysctl SYSCTL_HANDLER_ARGS {
             native_gpu_dcvs_ext[3], native_gpu_dcvs_ext[4], mc / 1000, (mc < 0 ? -mc : mc) % 1000 / 100,
             native_gpu_dcvs_ext[6], native_gpu_dcvs_ext[7]);
     if (n <= 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
-    const int extra = snprintf(buf + n, sizeof(buf) - n,
+    const int extra = snprintf(buf + n, sizeof(buf) - (size_t)n,
         " bw_idx=%u vote_fail=%u wait_top=%u pending_samples=%u pending_top=%u paired_ramps=%u"
         " ttbr=%u vm_drains=%llu vm_drain_us=%llu vm_drain_8ms=%llu submits=%llu submit_us=%llu publish_us=%llu"
         " vm_blocks=%llu vm_rechecks=%llu vm_block_us=%llu"
@@ -193,8 +193,8 @@ static int uke_gpu_dcvs_sysctl SYSCTL_HANDLER_ARGS {
         native_adreno_cp_aperture ? (int32_t)native_adreno_cp_aperture[1] : INT32_MIN,
         native_adreno_cp_aperture ? native_adreno_cp_aperture[2] : UINT32_MAX,
         native_adreno_table_switches ? native_adreno_table_switches[0] : 0);
-    if (extra < 0 || (size_t)extra >= sizeof(buf) - n) return EOVERFLOW;
-    return SYSCTL_OUT(req, buf, (size_t)n + extra + 1);
+    if (extra < 0 || (size_t)extra >= sizeof(buf) - (size_t)n) return EOVERFLOW;
+    return SYSCTL_OUT(req, buf, (size_t)n + (size_t)extra + 1);
 }
 
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_dcvs,
@@ -320,3 +320,89 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_tx,
             "muyu WCN7850 TX/RX/buffer/notes live diagnostics");
 
 void uke_dpu9_sysctl_anchor(void) {}
+
+#include "BluetoothDiag.h"
+extern BluetoothDiag native_bt_diag __attribute__((weak_import));
+
+static int uke_bt_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    const BluetoothDiag *d = &native_bt_diag;
+    char buf[640];
+#define BT_CACHED(field) (d ? __atomic_load_n(&d->field, __ATOMIC_ACQUIRE) : 0u)
+    const int n = snprintf(buf, sizeof buf,
+        "mode=%u state=%u stage=%u error=%d cleanup=%d owners=%x powered=%u baud=%u "
+        "product=%x soc=%x rom=%x patch=%x pins=%x firmware_mask=%x tlv_sent=%u tlv_acks=%u "
+        "tlv_status=%u tx=%llu rx=%llu timeouts=%llu line_errors=%llu dma_errors=%llu",
+        BT_CACHED(mode), BT_CACHED(state), BT_CACHED(stage), (int)BT_CACHED(error),
+        (int)BT_CACHED(cleanup), BT_CACHED(owners), BT_CACHED(powered), BT_CACHED(baud),
+        BT_CACHED(product), BT_CACHED(soc), BT_CACHED(rom), BT_CACHED(patch), BT_CACHED(pins),
+        BT_CACHED(firmware), BT_CACHED(sent), BT_CACHED(acks), BT_CACHED(status),
+        BT_CACHED(tx), BT_CACHED(rx), BT_CACHED(timeouts), BT_CACHED(lineErrors), BT_CACHED(dmaErrors));
+#undef BT_CACHED
+    if (n < 0 || (size_t)n >= sizeof buf) return EOVERFLOW;
+    return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, uke_bt_sysctl, "A", "Cached WCN7850 Bluetooth bring-up observations");
+
+#include "UkeAudioDiag.h"
+extern UkeAudioDiag native_audio_diag __attribute__((weak_import));
+extern volatile int32_t native_adsp_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_audio_service[8] __attribute__((weak_import));
+
+/* Never call into a driver from this handler, even when audio is offline. */
+static int uke_audio_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    char buf[768];
+    const UkeAudioDiag *d = &native_audio_diag;
+#define CACHED(field) (d ? __atomic_load_n(&d->field, __ATOMIC_ACQUIRE) : 0u)
+    const int n = snprintf(buf, sizeof buf,
+        "adsp_stage=%d adsp_err=%d glink=%u spf=%u worker_stage=%u worker_err=%d "
+        "l7b=%d ack=%x ids=%04x/%04x/%04x/%04x configured=%x calibrated=%x "
+        "smmu=%x prm=%x tdm_hz=%u graph_open=%x mapped=%u pll=%x sysst_valid=%x "
+        "sysst=%04x/%04x/%04x/%04x fault=%x mute=%x dma_submitted=%u dma_completed=%u "
+        "dma_timeouts=%u dma_underruns=%u write_status=%x cleanup_err=%x service=%d "
+        "running=%u tdm_clk_status=%d cmd_op=%x cmd_status=%x cmd_failure=%u cmd_token=%u attenuation_db=%u",
+        native_adsp_stats ? __atomic_load_n(&native_adsp_stats[0], __ATOMIC_ACQUIRE) : 0,
+        native_adsp_stats ? __atomic_load_n(&native_adsp_stats[1], __ATOMIC_ACQUIRE) : 0,
+        CACHED(glink), CACHED(spf), CACHED(stage), (int)CACHED(error), (int)CACHED(rail), CACHED(ack),
+        CACHED(id[0]), CACHED(id[1]), CACHED(id[2]), CACHED(id[3]), CACHED(configured), CACHED(calibrated),
+        CACHED(smmu), CACHED(prm), CACHED(tdm), CACHED(graph), CACHED(mapped), CACHED(pll), CACHED(valid),
+        CACHED(sysst[0]), CACHED(sysst[1]), CACHED(sysst[2]), CACHED(sysst[3]), CACHED(fault), CACHED(muted),
+        CACHED(submitted), CACHED(completed), CACHED(timeouts), CACHED(underruns), CACHED(writeStatus),
+        CACHED(cleanup), native_audio_service ? __atomic_load_n(&native_audio_service[0], __ATOMIC_ACQUIRE) : 0,
+        CACHED(running), (int)CACHED(clockStatus), CACHED(cmdOp), CACHED(cmdStatus), CACHED(cmdFailure),
+        CACHED(cmdToken), CACHED(attenuationDb));
+#undef CACHED
+    if (n < 0 || (size_t)n >= sizeof buf) return EOVERFLOW;
+    return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_audio, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, uke_audio_sysctl, "A", "Cached audio bring-up observations");
+
+/* Read only cached observations. Weak imports also cover firmware-free CI builds. */
+extern volatile int32_t native_video_stats[24] __attribute__((weak_import));
+extern volatile uint32_t vt_paravirt_stage __attribute__((weak_import));
+extern volatile uint32_t vt_host_sessions __attribute__((weak_import));
+extern volatile uint32_t vt_host_frames_in __attribute__((weak_import));
+extern volatile uint32_t vt_host_frames_out __attribute__((weak_import));
+extern volatile uint32_t vt_host_errors __attribute__((weak_import));
+
+static int uke_iris_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    char buf[384];
+#define IRIS_STAT(i) (native_video_stats ? __atomic_load_n(&native_video_stats[i], __ATOMIC_ACQUIRE) : 0)
+#define IRIS_VT(field) (&field ? __atomic_load_n(&field, __ATOMIC_ACQUIRE) : 0u)
+    const int n = snprintf(buf, sizeof buf,
+        "mode=%d stage=%d err=%d pas_status=%d hfi_ready=%d fw_booted=%d "
+        "irq_count=%d worker_count=%d vt_published=%d sessions=%u frames_in=%u frames_out=%u errors=%u power_state=%d",
+        IRIS_STAT(18), IRIS_STAT(0), IRIS_STAT(1), IRIS_STAT(10), IRIS_STAT(19), IRIS_STAT(20),
+        IRIS_STAT(3), IRIS_STAT(4), IRIS_VT(vt_paravirt_stage) == 2, IRIS_VT(vt_host_sessions),
+        IRIS_VT(vt_host_frames_in), IRIS_VT(vt_host_frames_out), IRIS_VT(vt_host_errors), IRIS_STAT(21));
+#undef IRIS_STAT
+#undef IRIS_VT
+    if (n < 0 || (size_t)n >= sizeof buf) return EOVERFLOW;
+    return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_iris, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, uke_iris_sysctl, "A", "Cached Iris self-test and VideoToolbox counters");

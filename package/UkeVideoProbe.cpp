@@ -14,20 +14,21 @@
 #include "QcomIrisDevice.h"
 extern "C" {
 #include "QcomMdt.h"
-#include "QcomRpmh.h"
+#include <QcomRpmh.h>   // namespaced remoteproc provider
 #include "QcomScm.h"
 #include "Sm8550AppsSmmu.h"
 #include "Sm7675VideoCc.h"
-#include "ArmSmmu4KLive.h"
 #include "QcomIrisMmu.h"
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 /* [0] stage (negative: the step that failed), [1] its error, [2] bank | asid << 8 | output bits << 24, [3] interrupts, [4] thread
  * passes, [5] core state, [6] last system error, [7] recoveries, [8] suspends, [9] resumes, [10] firmware load result, [11] videocc
- * failed step | value << 8, [12] SCM x0 of the last failed call, [13] its x1, [14] RPMh resources found (bit 0 mmcx, 1 mxc, 2 MM1),
+ * failed step | value << 8, [12] SCM x0 of the last failed call, [13] its x1, [14] RPMh resources found (bit 0 mxc, 1 mmcx, 2 MM1, 3 CN0),
  * [15] the last table status, [16] bytes mapped / 4 KiB, [17] live buffers. native_video_text: the firmware's image version. */
 extern const uint8_t uke_video_firmware[];
 extern const uint32_t uke_video_firmware_size;
+/* [18] iris mode, [19..20] latched HFI init and firmware boot results,
+ * [21] controller power (0 off, 1 on, -1 unknown after fault). */
 volatile int32_t native_video_stats[24];
 char native_video_text[128];
 /* The last buffer the VPU could not be given: [0] how many, [1] its bytes / 4 KiB, [2] the step (1 the memory, 2 wiring it, 3 its
@@ -54,7 +55,7 @@ constexpr uint32_t kLevelNominal = 256;           // RPMH_REGULATOR_LEVEL_NOM
 constexpr uint16_t kSids[2] = {0x1940, 0x1947};
 constexpr unsigned kPollBudget = 1000;
 
-enum Stage {StMapped = 1, StDomain, StQueues, StInterrupt, StThreads, StFirmware, StHfi, StReady};
+enum Stage {StMapped = 1, StDomain, StQueues, StInterrupt, StThreads, StFirmware, StHfi, StReady, StPublish};
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va; uint64_t size;};
 bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits cache = kIOMapInhibitCache)
@@ -233,6 +234,7 @@ bool vote()
 
 void fault()
 {
+    native_video_stats[21] = -1;
     v.faulted = true;
     __atomic_store_n(&v.ready, false, __ATOMIC_RELEASE);
 }
@@ -251,6 +253,7 @@ int powerOnController(void *)
     if (!sm7675_video_cc_configure(&v.ccIo, &v.cc, kMvs0Hz) ||
         v.cc.mvs0_div != 3 ||
         !sm7675_video_cc_controller_on(&v.ccIo, &v.cc)) return clockFault();
+    native_video_stats[21] = 1;
     return 0;
 }
 
@@ -273,17 +276,9 @@ int powerOffController(void *)
 {
     if (v.faulted) return -EIO;
     if (!v.cc.controller_on) return 0;
-    /* Same OEM order as 0012-sm7675-checked-power-and-oneshot-irq. */
-    constexpr uint32_t lpi = 0xb0054, lpiStatus = 0xb0058, nocClock = 0xe0020, nocReset = 0xe0018, spare = 0xe0028;
-    wr(v.vpu, lpi, 0);
-    for (unsigned i = 0; rd(v.vpu, lpiStatus); ++i) {
-        if (i == 10) return clockFault();
-        IODelay(200);
-    }
-    wr(v.vpu, 0xc0014, 3);
-    wr(v.vpu, 0xc0018, 1);
-    wr(v.vpu, 0xc0018, 0);
-    wr(v.vpu, 0xc0014, 0);
+    /* iris_vpu33_power_off_controller, through the Cliffs reset providers. */
+    constexpr uint32_t nocClock = 0xe0020, nocReset = 0xe0018, spare = 0xe0028;
+    if (!qcom_iris_vpu_power_off_controller(&v.vpuIo)) return clockFault();
     if (!sm7675_video_cc_reset_controller(&v.ccIo)) return clockFault();
     wr(v.vpu, nocClock, rd(v.vpu, nocClock) | 1);
     wr(v.vpu, nocReset, rd(v.vpu, nocReset) | 1);
@@ -296,16 +291,20 @@ int powerOffController(void *)
     wr(v.vpu, nocReset, rd(v.vpu, nocReset) & ~1u);
     IODelay(100);
     if (!sm7675_video_cc_xo_reset(&v.ccIo, false)) return clockFault();
-    wr(v.vpu, spare, rd(v.vpu, spare) & ~2u);
+    wr(v.vpu, spare, 0);
     wr(v.vpu, nocClock, rd(v.vpu, nocClock) & ~1u);
-    return sm7675_video_cc_controller_off(&v.ccIo, &v.cc) ? 0 : clockFault();
+    if (!sm7675_video_cc_controller_off(&v.ccIo, &v.cc)) return clockFault();
+    // MDSS shares mmcx.lvl on SM8635 and has no owner in the remoteproc voter.
+    // Keep v.voted set across idle: releasing Video can zero both rails and MM1/CN0.
+    native_video_stats[21] = 0;
+    return 0;
 }
 
 int prepareBoot(void *)
 {
     if (!v.firmwareMmap.iova) return -EIO;
     /* Iris33 two-pipe presets and the Cliffs firmware's MMIO mmap ABI. */
-    wr(v.vpu, 0xb0088, rd(v.vpu, 0xb0088) & ~0x11u);
+    wr(v.vpu, 0xb0088, 0);
     wr(v.vpu, 0x10830, 0x33332222);
     wr(v.vpu, 0x10834, 0x44444444);
     wr(v.vpu, 0x10838, 0x00001022);
@@ -397,7 +396,9 @@ int loadFirmwareImage()
 
 int loadFirmware(void *)
 {
+    if (!v.ready) native_video_stats[0] = StFirmware;
     const int rc = loadFirmwareImage();
+    if (!rc && !v.ready) native_video_stats[0] = StHfi;
     native_video_stats[10] = rc;
     return rc;
 }
@@ -405,6 +406,7 @@ int unloadFirmware(void *)
 {
     if (!v.firmwareOwned) return 0;
     if (!scmOk(scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, 1, QCOM_IRIS_PAS_ID, 0, 0))) {
+        native_video_stats[10] = -EIO;
         fault();
         return -EIO;
     }
@@ -511,7 +513,7 @@ void workThread(void *, wait_result_t)
         const uint64_t now = nowMs();
         if (v.recoveryAt && now >= v.recoveryAt) {
             v.recoveryAt = 0;
-            if (!v.faulted) qcom_iris_core_recover(&v.core);
+            if (QcomIrisDeviceReady()) qcom_iris_core_recover(&v.core);
         }
         if (v.suspendAt && nowMs() >= v.suspendAt) {
             v.suspendAt = 0;
@@ -760,7 +762,7 @@ bool start()
     v.irqDepth = 1;
     if (!armcpu_spi_attach || !armcpu_spi_mask || armcpu_spi_attach(kIntid, false, primary, nullptr, nullptr, nullptr))
         {fail(StInterrupt, -EIO); return false;}
-    armcpu_spi_mask(kIntid, true);
+    if (armcpu_spi_mask(kIntid, true)) {fail(StInterrupt, -EIO); return false;}
     native_video_stats[0] = StInterrupt;
 
     thread_t thread = nullptr;
@@ -769,8 +771,12 @@ bool start()
     if (kernel_thread_start(workThread, nullptr, &thread) != KERN_SUCCESS) {fail(StThreads, -ENOMEM); return false;}
     thread_deallocate(thread);
     IOLockLock(v.lock);
+    native_video_stats[0] = StThreads;
     const int boot = qcom_iris_core_init(&v.core);
+    native_video_stats[20] = v.core.fw_booted;
+    native_video_stats[19] = boot == 0;
     const int stopped = qcom_iris_core_deinit(&v.core);
+    v.recoveryAt = 0; // Never restart a failed PAS/HFI self-test.
     note();
     IOLockUnlock(v.lock);
     if (boot || stopped) {
@@ -786,17 +792,22 @@ bool start()
 }  // namespace
 
 extern "C" void qcom_iris_video_publish(void);
+extern "C" volatile uint32_t vt_paravirt_stage;
 extern "C" void uke_video_probe(void)
 {
-    uint32_t mode = 2;
-    PE_parse_boot_argn("uke-video", &mode, sizeof mode);
-    if (mode < 1 || mode > 3) return;
+    uint32_t mode = 0;
+    if (!PE_parse_boot_argn("iris", &mode, sizeof mode) || (mode != 1 && mode != 2)) return;
+    native_video_stats[18] = (int32_t)mode;
     if (!start()) {
         IOLog("UKE Iris: stage %d error %d\n", native_video_stats[0], native_video_stats[1]);
         return;
     }
     if (mode < 2) return;
-    v.encoder = mode == 3;
+    v.encoder = false;
     __atomic_store_n(&v.ready, true, __ATOMIC_RELEASE);
     qcom_iris_video_publish();
+    if (vt_paravirt_stage != 2) {
+        __atomic_store_n(&v.ready, false, __ATOMIC_RELEASE);
+        fail(StPublish, -EIO);
+    }
 }

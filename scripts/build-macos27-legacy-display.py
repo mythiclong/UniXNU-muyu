@@ -786,7 +786,17 @@ if (KITS / 'AdspProbe.cpp').is_file() and (remoteproc / 'Sm7675RemoteProc.cpp').
         compile_cpp(KITS / 'UkeSensorRpc.cpp', BATT_OUT / 'UkeSensorRpc.o', rp_inc)
         extra_objects.append(BATT_OUT / 'UkeSensorRpc.o')
     if (KITS / 'UkeAudioProbe.cpp').is_file():
-        compile_cpp(KITS / 'UkeAudioProbe.cpp', BATT_OUT / 'UkeAudioProbe.o', ('-Oz', *rp_inc))
+        import tomllib
+        # The kit name remains uke on both boards. Never fall back to FS19xx on muyu.
+        soc = tomllib.loads((device_root / 'board.toml').read_text())['board']['soc'].upper()
+        require(soc in ('SM7675', 'SM8635'), f'Unknown speaker board: {soc}')
+        audio_flags = ('-Oz', *rp_inc)
+        if soc == 'SM8635':
+            subprocess.run([sys.executable, device_root / 'scripts/gen-muyu-aw88261.py'], check=True)
+            audio_flags += ('-DMUYU_AW88261=1', '-I', str(device_root / '.cache/firmware/aw88261'))
+            compile_cpp(KITS / 'MuyuAw88261.cpp', BATT_OUT / 'MuyuAw88261.o', audio_flags)
+            extra_objects.append(BATT_OUT / 'MuyuAw88261.o')
+        compile_cpp(KITS / 'UkeAudioProbe.cpp', BATT_OUT / 'UkeAudioProbe.o', audio_flags)
         extra_objects.append(BATT_OUT / 'UkeAudioProbe.o')
     if (KITS / 'ShengAudioService.cpp').is_file():
         compile_cpp(KITS / 'ShengAudioService.cpp', BATT_OUT / 'ShengAudioService.o', ('-Oz', '-DXNU_TARGET_OS_OSX=1', *rp_inc))
@@ -986,23 +996,28 @@ if (sep_dir / 'MinimalAppleSEP.cpp').is_file() and (sep_dir / 'MinimalAppleSEPPr
         extra_objects.append(SEP_OUT / 'MinimalAppleSEPUkeBridge.o')
     print('MinimalAppleSEP: compiled MinimalAppleSEPProbe + Registry + late MinimalAppleSEP + UkeBridge')
 
-# SM7675 Iris 3.0 VPU (QcomIris + Sm7675VideoCc + Sm8550AppsSmmu + UkeVideoProbe + VideoToolboxProbe + VtParavirt).
+# SM8635 Cliffs Iris 3.3 VPU (QcomIris + Sm7675VideoCc + Sm8550AppsSmmu + UkeVideoProbe + VideoToolboxProbe + VtParavirt).
 iris_dir = ROOT / 'drivers/QcomIris'
 if not (iris_dir / 'src/IrisCore.c').is_file():
     iris_dir = KITS.resolve().parent / 'drivers/QcomIris'
-video_fw = ROOT / '.cache/firmware/uke-video-4.0.4/vpu30_2v.mbn'
-if (KITS / 'UkeVideoProbe.cpp').is_file() and (iris_dir / 'src/IrisCore.c').is_file() and video_fw.is_file():
+video_fw = KITS.resolve().parent / '.cache/firmware/iris/vpu30_2v.mbn'
+if video_fw.is_file():
+    run([sys.executable, KITS.resolve().parent / 'scripts/stage-iris-firmware.py', '--check', video_fw])
+    run([sys.executable, iris_dir / 'tools/fetch-sources.py', '--offline'])
     IRIS_OUT = OUT / 'qcom-iris'
     IRIS_OUT.mkdir(exist_ok=True)
     iris_linux = iris_dir / 'deps/linux/drivers/media/platform/qcom/iris'
     require((iris_linux / 'iris_vpu_buffer.c').is_file(),
             f'missing {iris_linux / "iris_vpu_buffer.c"} — run drivers/QcomIris/tools/fetch-sources.py')
     iris_flags = (
-        '-Oz', '-I', str(iris_dir / 'include'), '-I', str(iris_dir / 'kernel'),
+        '-Oz', '-DXNU_TARGET_OS_OSX=1', '-I', str(iris_dir / 'include'), '-I', str(iris_dir / 'kernel'),
         '-I', str(iris_dir / 'shim'), '-I', str(iris_linux),
         '-I', str(ROOT / 'kits/ArmSmmu4K'), '-I', str(remoteproc), '-I', str(KITS),
     )
-    iris_c = [
+    live_src = IRIS_OUT / 'IrisLive.c'
+    run(['patch', '-s', '-o', live_src, ROOT / 'kits/ArmSmmu4K/ArmSmmu4KLive.c'],
+        input=(iris_dir / 'tools/iris-live.patch').read_bytes())
+    iris_c = [live_src,
         *sorted((iris_dir / 'src').glob('*.c')),
         iris_linux / 'iris_vpu_buffer.c',
         KITS / 'Sm7675VideoCc.c',
@@ -1033,7 +1048,7 @@ if (KITS / 'UkeVideoProbe.cpp').is_file() and (iris_dir / 'src/IrisCore.c').is_f
     video_fw_obj = IRIS_OUT / 'video-firmware.o'
     run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', video_asm, '-o', video_fw_obj])
     extra_objects.append(video_fw_obj)
-    print(f'Video(SM7675/QcomIris): compiled {len(iris_c)} C + 5 C++ + firmware ({video_fw.stat().st_size} B, sha256={sha(video_fw)[:16]})')
+    print(f'Video(SM8635/QcomIris): compiled {len(iris_c)} C + 5 C++ + firmware ({video_fw.stat().st_size} B, sha256={sha(video_fw)[:16]})')
 else:
     # Public CI builds without proprietary vpu30_2v.mbn: provide a strong no-op uke_video_probe()
     # in the same archive as LegacyDisplayProbe.o so ld-prime emits 0 chained-fixup imports
@@ -1044,7 +1059,7 @@ else:
     stub_src.write_text('void uke_video_probe(void);\nvoid uke_video_probe(void) {}\n')
     compile_c(stub_src, VIDEO_STUB_OUT / 'UkeVideoStub.o', ('-Oz',))
     extra_objects.append(VIDEO_STUB_OUT / 'UkeVideoStub.o')
-    print('Video(SM7675/QcomIris): firmware absent; compiled strong no-op uke_video_probe stub')
+    print('Video(SM8635/QcomIris): firmware absent; compiled strong no-op uke_video_probe stub')
 
 keystore_source = ROOT / 'kits/uke/KeyStoreProbe.cpp'
 compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o')

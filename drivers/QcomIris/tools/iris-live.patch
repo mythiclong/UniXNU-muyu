@@ -1,0 +1,34 @@
+--- ArmSmmu4KLive.c
++++ ArmSmmu4KLive.c
+@@ -1,3 +1,3 @@
+ /* SPDX-License-Identifier: MIT */
+-#include "ArmSmmu4KLive.h"
++#include "QcomIrisMmu.h"
+ #define PAGE UINT64_C(4096)
+@@ -31,7 +31,7 @@
+     if(!(r->permissions&ArmSmmu4KExecute))attrs|=UINT64_C(3)<<53;
+     if(!(r->permissions&ArmSmmu4KPrivileged))attrs|=1u<<6;
+     if(!(r->permissions&ArmSmmu4KWrite))attrs|=1u<<7;
+-    if(r->writeback)attrs|=1u<<2;
++    attrs|=(uint64_t)r->writeback<<2; /* MAIR 2 = Device-nGnRnE */
+     return (r->physical+(iova-r->iova))|attrs;
+ }
+ static const ArmSmmu4KRange *find(const ArmSmmu4KRange *ranges,size_t count,uint64_t iova)
+@@ -75,7 +75,7 @@
+     uint64_t physical_limit=UINT64_C(1)<<a->config.output_bits;
+     if(!r || !r->bytes || ((r->iova|r->physical|r->bytes)&4095) ||
+         !(r->permissions&ArmSmmu4KRead) || (r->permissions&~15u) ||
+-        r->writeback>1 || (r->shareability!=2 && r->shareability!=3) ||
++        r->writeback>2 || (r->shareability!=2 && r->shareability!=3) ||
+         r->physical>=physical_limit || r->bytes>physical_limit-r->physical ||
+         r->iova<a->iova || r->iova-a->iova>=a->bytes ||
+         r->bytes>a->bytes-(r->iova-a->iova))return ArmSmmu4KBadRange;
+@@ -96,7 +96,7 @@
+  * comparisons per map (int-144: 368 ms per map on average, 8 s at worst). Without scratch, or a side larger than it, the
+  * comparison is the pairwise loop. */
+ static unsigned alias_class(const ArmSmmu4KRange *r)
+-{return (r->writeback&1u)|((r->shareability&3u)<<1)|((r->permissions&ArmSmmu4KPrivileged)?8u:0u);}
++{return (r->writeback&3u)|((r->shareability&1u)<<2)|((r->permissions&ArmSmmu4KPrivileged)?8u:0u);}
+ typedef struct {
+     const ArmSmmu4KRange *ranges;size_t count;
+     unsigned cls;int same;   /* members: class == cls (same) or class != cls */
