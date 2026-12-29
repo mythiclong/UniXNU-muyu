@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// iPadOS SmartCoverServiceFilter matches Keyboard, Touch Pad and Finger usage
-// pairs on a single HID service. The contacts are Physical collections so
-// they are included in DeviceUsagePairs. X/Y use centimetres for
-// SurfaceDimensions. Keyboard Power controls the on-screen keyboard when
-// the cover is folded away.
+// The macOS cover exposes keyboard, consumer and relative mouse input.
+// WN8030 contacts are internal to the translator or the separate MT2 bridge.
 #include <IOKit/hid/IOHIDDevice.h>
-#include "Wn8030.h"
+#include "KeyboardTelemetry.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOCommandGate.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSArray.h>
@@ -32,11 +30,13 @@ constexpr uint32_t kLongestReport = WN8030_TOUCHPAD_REPORT;
 constexpr uint32_t kPointerReportSize = 8;
 constexpr uint32_t kBacklightReportSize = 5;
 
-static inline uint64_t coverNowMs() {
+static inline uint64_t coverNowUs() {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns / 1000000ULL;
+    return ns / 1000ULL;
 }
+
+static inline uint64_t coverNowMs() { return coverNowUs() / 1000ULL; }
 
 static inline uint64_t trackpadFrameUs() {
     static uint64_t cached = 0;
@@ -136,6 +136,7 @@ bool validInputLength(const uint8_t *bytes, uint32_t length) {
 
 // [0] devices started, [1] input reports, [2] failed input reports, [3] output reports, [4] feature reads, [5] last failure
 extern "C" {volatile int32_t native_keyboard_hid_stats[6];}
+PointerStats keyboardPointerStats{};
 
 // Native Apple Magic Trackpad 2 HID simulator matching AppleTopCaseHIDEventDriver
 // ("Trackpad HID Bridge - MT", VID=0x05ac PID=0x0002 -> AppleMultitouchTrackpadHIDEventDriver).
@@ -655,6 +656,8 @@ class ShengKeyboardCover : public IOHIDDevice {
     bool gateAdded = false, stopping = false, reporting = false;
     // Touchpad -> macOS Mouse gesture translator state (protected by gate).
     struct TouchpadState {
+        uint32_t contacts = 0;
+        uint8_t rawButtons = 0;
         bool     trackingOne = false;
         uint8_t  oneId = 0;
         int32_t  lastX = 0, lastY = 0;
@@ -690,7 +693,64 @@ class ShengKeyboardCover : public IOHIDDevice {
             static_cast<uint8_t>(clampInt8(vwheel)),
             static_cast<uint8_t>(clampInt8(hpan)),
         };
-        return dispatchRawReport(rep, sizeof rep);
+        const IOReturn result = dispatchRawReport(rep, sizeof rep);
+        if (!result) __atomic_add_fetch(&keyboardPointerStats.sent, 1, __ATOMIC_RELAXED);
+        return result;
+    }
+
+    // Same work-loop gate as submitAction. Only translated, same-phase moves
+    // enter this batch. tp.prevButtons stays unchanged until after a flush.
+    IOTimerEventSource *motionTimer = nullptr;
+    bool timerArmed = false;
+    uint64_t nextMotionUs = 0;
+    struct Motion {
+        int32_t x, y, wheel, pan;
+        uint32_t count;
+    } motion{};
+
+    IOReturn flushMotion() {
+        if (!motion.count) return kIOReturnSuccess;
+        const Motion m = motion;
+        motion = {};
+        if (timerArmed) {
+            motionTimer->cancelTimeout();
+            timerArmed = false;
+        }
+        const bool send = m.x || m.y || m.wheel || m.pan;
+        __atomic_add_fetch(&keyboardPointerStats.saved, m.count - unsigned(send), __ATOMIC_RELAXED);
+        if (!send) return kIOReturnSuccess;
+        nextMotionUs = coverNowUs() + trackpadFrameUs();
+        return dispatchPointer(tp.prevButtons, m.x, m.y, m.wheel, m.pan);
+    }
+
+    static void motionDue(OSObject *owner, IOTimerEventSource *) {
+        auto *self = static_cast<ShengKeyboardCover *>(owner);
+        self->timerArmed = false;
+        if (!self->stopping) self->flushMotion();
+    }
+
+    IOReturn queueMotion(uint64_t nowUs, int32_t dx, int32_t dy, int32_t wheel, int32_t pan) {
+        __atomic_add_fetch(&keyboardPointerStats.moves, 1, __ATOMIC_RELAXED);
+        // Each sample is bounded by kJumpLimit (wheel/pan also divided by
+        // kScrollDiv). Flush before addition could exceed a HID field.
+        if (motion.x + dx > 32767 || motion.x + dx < -32767 ||
+            motion.y + dy > 32767 || motion.y + dy < -32767 ||
+            motion.wheel + wheel > 127 || motion.wheel + wheel < -127 ||
+            motion.pan + pan > 127 || motion.pan + pan < -127) flushMotion();
+        motion.x += dx;
+        motion.y += dy;
+        motion.wheel += wheel;
+        motion.pan += pan;
+        ++motion.count;
+        // Leading sample is immediate. Arm once for the remainder of this
+        // interval, even if the controller goes quiet without a lift.
+        if (!motionTimer || nowUs >= nextMotionUs) return flushMotion();
+        if (!timerArmed) {
+            const auto remaining = static_cast<uint32_t>(nextMotionUs - nowUs);
+            timerArmed = motionTimer->setTimeoutUS(remaining) == kIOReturnSuccess;
+            if (!timerArmed) return flushMotion();
+        }
+        return kIOReturnSuccess;
     }
 
     IOReturn emitCtrlArrow(uint8_t arrowUsage) {
@@ -746,7 +806,18 @@ class ShengKeyboardCover : public IOHIDDevice {
             }
         }
 
-        const uint64_t now = coverNowMs();
+        const uint64_t nowUs = coverNowUs();
+        const uint64_t now = nowUs / 1000;
+        // Compare physical contacts before drag logic selects one finger.
+        // Include IDs so a replacement at the same count also ends a batch.
+        uint32_t contacts = activeCount;
+        for (unsigned i = 0; i < activeCount; ++i) contacts = (contacts << 8) | ids[i];
+        if (contacts != tp.contacts || rawButtons != tp.rawButtons) {
+            flushMotion();
+            nextMotionUs = 0;
+            tp.contacts = contacts;
+            tp.rawButtons = rawButtons;
+        }
         int32_t dx = 0, dy = 0, vwheel = 0, hpan = 0;
         const uint8_t outButtons = !rawButtons ? 0 : tp.prevButtons ? tp.prevButtons :
             ((rawButtons & 2u) || activeCount >= 2) ? 2 : 1;
@@ -888,10 +959,11 @@ class ShengKeyboardCover : public IOHIDDevice {
             tp.lastTwoY = cy;
         }
 
-        if (outButtons != tp.prevButtons || dx != 0 || dy != 0 || vwheel != 0 || hpan != 0) {
+        if (buttonEdge) {
             tp.prevButtons = outButtons;
-            return dispatchPointer(outButtons, dx, dy, vwheel, hpan);
+            return dispatchPointer(outButtons, 0, 0, 0, 0);
         }
+        if (dx || dy || vwheel || hpan) return queueMotion(nowUs, dx, dy, vwheel, hpan);
         return kIOReturnSuccess;
     }
 
@@ -904,8 +976,10 @@ class ShengKeyboardCover : public IOHIDDevice {
         auto *reportBytes = static_cast<uint8_t *>(bytes);
         if (!self->lidSensor && reportBytes[0] == WN8030_TOUCHPAD_ID && count == WN8030_TOUCHPAD_REPORT) {
             if (cancelTouch) self->tp.tapCandidate = false;
+            else if (!self->mt2) __atomic_add_fetch(&keyboardPointerStats.raw, 1, __ATOMIC_RELAXED);
             return self->handleTouchpadFrame(reportBytes);
         }
+        self->flushMotion(); // Preserve ordering across keyboard/modifier and consumer reports.
         return self->dispatchRawReport(reportBytes, count);
     }
 
@@ -1048,7 +1122,12 @@ public:
         if (!lidSensor) {
             uint32_t mt2Mode = 1;
             PE_parse_boot_argn("uke-mt2", &mt2Mode, sizeof(mt2Mode));
-            if (mt2Mode != 0) {
+            if (mt2Mode == 0) {
+                motionTimer = IOTimerEventSource::timerEventSource(this, &ShengKeyboardCover::motionDue);
+                if (motionTimer && inputLoop->addEventSource(motionTimer) != kIOReturnSuccess)
+                    OSSafeReleaseNULL(motionTimer);
+                if (!motionTimer) IOLog("UKE KBD: pointer timer unavailable, using immediate reports\n");
+            } else {
                 auto *dev = new UkeMagicTrackpad;
                 if (dev && dev->init() && dev->attach(provider)) {
                     if (dev->start(provider)) {
@@ -1069,7 +1148,9 @@ public:
     }
     void stop(IOService *provider) override {
         if (gateAdded) gate->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-            static_cast<ShengKeyboardCover *>(owner)->stopping = true;
+            auto *self = static_cast<ShengKeyboardCover *>(owner);
+            self->stopping = true;
+            self->flushMotion();
             return kIOReturnSuccess;
         });
         if (mt2) {
@@ -1079,6 +1160,11 @@ public:
         IOHIDDevice::stop(provider);
     }
     void free() override {
+        if (motionTimer) {
+            motionTimer->cancelTimeout();
+            inputLoop->removeEventSource(motionTimer);
+            OSSafeReleaseNULL(motionTimer);
+        }
         if (gateAdded) inputLoop->removeEventSource(gate);
         OSSafeReleaseNULL(mt2);
         OSSafeReleaseNULL(inputReport);

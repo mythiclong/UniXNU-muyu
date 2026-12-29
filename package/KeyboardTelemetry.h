@@ -4,6 +4,12 @@
 #define UKE_KEYBOARD_TELEMETRY_H
 #include "Wn8030.h"
 
+// Pointer-mode only. The HID work loop writes these, the diagnostic worker reads them.
+struct PointerStats {
+    uint32_t raw, moves, sent, saved;
+};
+extern PointerStats keyboardPointerStats;
+
 struct KeyboardTelemetry {
     static constexpr unsigned capacity = 32;
     struct Vendor {

@@ -79,3 +79,33 @@ UKE TCH: fail step <N> code <M>      # 任一步失败
 - TCH 心跳/阶段行是 IOLog→msgbuf，`offline-legacy-noconsole` 只静音屏幕输出；配合 `c2f0582`（msgbuf 镜像进 userdata）可从主机侧读全量日志。
 - `unixnu.toml` 1121 B 正常（已验证 v3 镜像 1148 B 工作正常，"~1102 B 丢参数"的坑不适用于这条 payload 路径）。
 - Y 镜像常量 `TB_TOUCH_AXIS_MAX_Y=20319` 与可能的 X 镜像/XY 交换：等真实手势判定，一次改一个。
+
+## Muyu macOS 27.3 — WindowServer type 11 and cover cadence
+
+With `uke-mt2=0`, `KeyboardCover.cpp` consumes WN8030 contact frames (0x19)
+internally. Its input descriptor exposes keyboard (0x05), consumer (0x06)
+and an eight-byte relative mouse (0x1a). It has no Digitizer usage page.
+
+With `touch-hid=1`, `TouchProbe.cpp` publishes Novatek contacts to
+`drivers/ShengHidInput/NativeHidInput.cpp`. Report ID 3 describes a Touch
+Screen (0x0d/0x04). Its 62 bytes comprise the ID, ten six-byte finger slots
+(tip/confidence, identifier, little-endian X/Y in 0..32767) and a count that
+includes explicit lifts. IOHID event type 11 means Digitizer. This is expected
+for that collection. The host test checks the descriptor and down/lift bytes.
+
+`hid_event_callback: Invalid event type: 11` is consistent with a desktop
+callback rejecting a normal digitizer event. The log alone cannot identify
+the sender or establish malformed input. Keep the display binding, collection
+dispatch and touch enabled. Compare warning counts in equal idle, cover-only
+and screen-only intervals. If needed, repeat the cover test with `touch-hid=0`
+for one diagnostic boot with another input device available, then restore 1.
+
+With `kbd-diag=1`, compare two quiet `UKE KBD PATH` samples around a drag.
+`tp_raw` counts actual cover frames, `moves` counts nonzero translated motion
+samples, `sent` counts successful mouse reports including clicks, and `saved`
+counts reports avoided by merging or cancellation. With no HID errors,
+`100 × Δsaved / Δmoves` gives the movement reduction when Δmoves is positive.
+At `vsync=120` the timer targets 8,333 µs between ordinary motion reports.
+Buttons, contact changes, keys and field limits can force earlier delivery.
+Check slow and fast pointer travel on hardware. macOS acceleration depends
+on event timing even when signed HID totals are identical.

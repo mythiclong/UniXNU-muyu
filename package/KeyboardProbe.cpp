@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Uke Nanosic keyboard cover on QUP0 SE3. Reuse sheng's HID lifecycle and run
-// all I2C transactions and HID submissions on one worker.
+// all I2C transactions on one worker. Pointer deadlines run on the HID work loop.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOCatalogue.h>
 #include <IOKit/IOMessage.h>
@@ -981,11 +981,15 @@ void keyboardDiagnostic() {
           kb->diagnosticKinds[2], kb->diagnosticKinds[3],
           __atomic_load_n(&kb->outputRequests, __ATOMIC_ACQUIRE),
           kb->backlight, kb->appliedBacklight, kb->reportedBacklight, native_keyboard_stats[18]);
-    IOLog("UKE KBD PATH: hid=%u/%u err=%x power=%u recovering=%u phase=%u active=%x mirq=%x rx=%x engine_irqs=%u\n",
+    IOLog("UKE KBD PATH: hid=%u/%u err=%x power=%u recovering=%u phase=%u active=%x mirq=%x rx=%x engine_irqs=%u tp_raw=%u moves=%u sent=%u saved=%u\n",
           native_keyboard_hid_stats[1], native_keyboard_hid_stats[2], native_keyboard_hid_stats[5],
           kb->asleep, kb->service.recovering, kb->bus.phase,
           rd32(kb->se.va, 0x40), rd32(kb->se.va, GENI_M_IRQ_STATUS),
-          rd32(kb->se.va, GENI_RX_FIFO_STATUS), native_keyboard_stats[12]);
+          rd32(kb->se.va, GENI_RX_FIFO_STATUS), native_keyboard_stats[12],
+          __atomic_load_n(&keyboardPointerStats.raw, __ATOMIC_RELAXED),
+          __atomic_load_n(&keyboardPointerStats.moves, __ATOMIC_RELAXED),
+          __atomic_load_n(&keyboardPointerStats.sent, __ATOMIC_RELAXED),
+          __atomic_load_n(&keyboardPointerStats.saved, __ATOMIC_RELAXED));
     KeyboardTelemetry &t = kb->telemetry;
     IOLog("UKE KBD PROTOCOL: auth=%u/%u/%u reason=%u other=%x accel=%u mouse=%u attach=%u key_s=%x mv=%u uart=%x ppm=%x ocp=%u result=%u/%x/%u errors=%u/%x/%u boundary=%u/%x overflow=%u input_ms=%llu\n",
           t.authRequests, t.authInit, t.authChallenge, t.authReason, native_keyboard_stats[15],
