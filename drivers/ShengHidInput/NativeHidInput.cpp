@@ -303,7 +303,8 @@ class NativeHidInput : public IOHIDDevice {
     int prevIds[TOUCH_FINGERS]={-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
     int prevX[TOUCH_FINGERS]={},prevY[TOUCH_FINGERS]={};
     static unsigned transformCoordinate(int value,int maximum) {
-        if(value<0)value=0;if(value>=maximum)value=maximum-1;
+        if(value<0)value=0;
+        if(value>=maximum)value=maximum-1;
         return (unsigned)((long long)value*32767/(maximum-1));
     }
     static uint32_t sanitizeRotation(uint32_t deg) {
@@ -344,7 +345,7 @@ class NativeHidInput : public IOHIDDevice {
         for(unsigned i=0;i<count;++i){ids[i]=native_touch_ids[i];xs[i]=native_touch_xs[i];ys[i]=native_touch_ys[i];}
         __asm__ volatile("dmb ish":::"memory");
         if(native_touch_seq!=before)return;      // torn read: retry on the next tick
-        self->lastSeq=before;
+        if(self->touchMouseMode)self->lastSeq=before;
         if(count==0) {
             self->touchRotationActive=__atomic_load_n(&self->touchRotationReq,__ATOMIC_RELAXED);
         }
@@ -388,45 +389,69 @@ class NativeHidInput : public IOHIDDevice {
             return;
         }
         // Sizes follow the axis maxima of the touch core: 30480 long, 20320 short, mapped to the same 0..32767 range.
-        unsigned char report[1+TOUCH_FINGERS*6+1]={3};
-        unsigned slot=0;
-        int nextIds[TOUCH_FINGERS],nextX[TOUCH_FINGERS],nextY[TOUCH_FINGERS];
-        for(unsigned i=0;i<count && slot<TOUCH_FINGERS;++i,++slot) {
-            unsigned x=transformCoordinate(xs[i],30480),y=transformCoordinate(ys[i],20320);
-            rotateNorm(self->touchRotationActive,&x,&y);
-            unsigned char *f=report+1+slot*6;
-            f[0]=3;f[1]=(unsigned char)(ids[i]&0xff);f[2]=(unsigned char)x;f[3]=(unsigned char)(x>>8);f[4]=(unsigned char)y;f[5]=(unsigned char)(y>>8);   // tip, valid
-            nextIds[slot]=ids[i];nextX[slot]=(int)x;nextY[slot]=(int)y;
-        }
-        const unsigned downCount=slot;
-        if(downCount>=2)edge::native_touch_hid_multi[0]=edge::native_touch_hid_multi[0]+1;
-        if(downCount>edge::native_touch_hid_multi[1])edge::native_touch_hid_multi[1]=downCount;
-        // Identifiers that were down and are gone: tip up at the last known position. They are matched by identifier, not by slot:
-        // the producer packs its fingers, so when one lifts the others move down a slot and a slot match would lift a finger still
-        // down and leave the lifted one stuck.
+        // The producer packs fingers. Match by the identifier on the wire, never by slot.
+        bool lift[TOUCH_FINGERS]={};
+        unsigned releases=0;
         for(unsigned j=0;j<TOUCH_FINGERS;++j) {
             const int id=self->prevIds[j];
             if(id<0)continue;
             bool kept=false;
-            for(unsigned i=0;i<downCount && !kept;++i)kept=(ids[i]&0xff)==(id&0xff);
-            if(kept || slot>=TOUCH_FINGERS)continue;
-            unsigned char *f=report+1+slot*6;
-            f[0]=2;f[1]=(unsigned char)(id&0xff);   // tip up, valid
-            f[2]=(unsigned char)self->prevX[j];f[3]=(unsigned char)(self->prevX[j]>>8);
-            f[4]=(unsigned char)self->prevY[j];f[5]=(unsigned char)(self->prevY[j]>>8);
-            ++slot;edge::native_touch_hid_multi[2]=edge::native_touch_hid_multi[2]+1;
+            for(unsigned i=0;i<count && !kept;++i)kept=(ids[i]&0xff)==(id&0xff);
+            if(!kept){lift[j]=true;++releases;}
         }
-        for(unsigned j=0;j<TOUCH_FINGERS;++j) {
-            self->prevIds[j]=j<downCount?nextIds[j]:-1;
-            if(j<downCount){self->prevX[j]=nextX[j];self->prevY[j]=nextY[j];}
+
+        // When the union exceeds ten contacts, first send the entire old set
+        // with vanished tips up. Retained tips stay down at their old positions.
+        // The second report can then carry all current fingers, including new IDs.
+        const bool split=count+releases>TOUCH_FINGERS;
+        for(unsigned pass=split?0u:1u;pass<2u;++pass) {
+            unsigned char report[1+TOUCH_FINGERS*6+1]={3};
+            unsigned slot=0;
+            int nextIds[TOUCH_FINGERS],nextX[TOUCH_FINGERS],nextY[TOUCH_FINGERS];
+            auto append=[&](int id,int x,int y,bool down) {
+                unsigned char *f=report+1+slot*6;
+                f[0]=down?3:2;f[1]=(unsigned char)(id&0xff);
+                f[2]=(unsigned char)x;f[3]=(unsigned char)(x>>8);
+                f[4]=(unsigned char)y;f[5]=(unsigned char)(y>>8);
+                if(down){nextIds[slot]=id;nextX[slot]=x;nextY[slot]=y;}
+                ++slot;
+            };
+            if(pass==0) {
+                for(unsigned j=0;j<TOUCH_FINGERS;++j)
+                    if(self->prevIds[j]>=0 && !lift[j])
+                        append(self->prevIds[j],self->prevX[j],self->prevY[j],true);
+            } else {
+                for(unsigned i=0;i<count;++i) {
+                    unsigned x=transformCoordinate(xs[i],30480),y=transformCoordinate(ys[i],20320);
+                    rotateNorm(self->touchRotationActive,&x,&y);
+                    append(ids[i],(int)x,(int)y,true);
+                }
+            }
+            const unsigned downCount=slot;
+            if(!split || pass==0) {
+                for(unsigned j=0;j<TOUCH_FINGERS;++j)
+                    if(lift[j])append(self->prevIds[j],self->prevX[j],self->prevY[j],false);
+            }
+            if(!slot)continue;
+            report[1+TOUCH_FINGERS*6]=(unsigned char)slot;
+            IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
+            IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
+            OSSafeReleaseNULL(buffer);
+            native_hid_input_observed(6,result);
+            native_touch_hid_reports=native_touch_hid_reports+1;
+            if(result!=kIOReturnSuccess)return;
+
+            // Commit each accepted report separately. If the second fails, the
+            // next notification must not lift the same fingers a second time.
+            for(unsigned j=0;j<TOUCH_FINGERS;++j) {
+                self->prevIds[j]=j<downCount?nextIds[j]:-1;
+                if(j<downCount){self->prevX[j]=nextX[j];self->prevY[j]=nextY[j];}
+            }
+            if(downCount>=2)edge::native_touch_hid_multi[0]=edge::native_touch_hid_multi[0]+1;
+            if(downCount>edge::native_touch_hid_multi[1])edge::native_touch_hid_multi[1]=downCount;
+            edge::native_touch_hid_multi[2]=edge::native_touch_hid_multi[2]+(slot-downCount);
         }
-        if(!slot)return;
-        report[1+TOUCH_FINGERS*6]=(unsigned char)slot;
-        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
-        IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
-        OSSafeReleaseNULL(buffer);
-        native_hid_input_observed(6,result);
-        native_touch_hid_reports=native_touch_hid_reports+1;
+        self->lastSeq=before;
     }
     // The button driver's thread calls buttonsNotify on every change of the pressed set.
     static void buttonsNotify(void *context,uint32_t mask) {
