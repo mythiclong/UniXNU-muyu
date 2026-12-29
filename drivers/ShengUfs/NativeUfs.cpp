@@ -329,12 +329,13 @@ extern "C" volatile uint32_t native_ufs_dpu_check[8];
 // a second output and follow the panel range. Ported from the same-device mainline's dual-display DPU work.
 constexpr uint32_t kDpuWindow = 0x10000000U, kDpuPanelSlots = 4, kDpuExternalSlots = 6;
 constexpr uint32_t kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
-static_assert(kDpuWindow + (kDpuPanelSlots + kDpuExternalSlots) * kDpuSlotBytes <= (1U << 30));
+static_assert(kDpuWindow + (kDpuPanelSlots + kDpuExternalSlots + 1) * kDpuSlotBytes <= (1U << 30));
 static uint64_t *gDpuTables;
 static uintptr_t gDpuCb;
 static IOLock *gDpuLock;
 static uintptr_t gDpuLiveCb;
-static unsigned gDpuSlots;
+static unsigned gDpuSlots, gDpuExternalCount;
+static bool gDpuCursor;
 // FSR fault bits (TF .. UUT, SS, MULTI); 0x600 is the format field.
 constexpr uint32_t kDpuFaults = 0xc00001feU;
 static void dpuClean (const void *start, size_t length)
@@ -355,7 +356,14 @@ static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t old
   (void) smmu;
   unsigned allocateExternal = 0;
   PE_parse_boot_argn ("uke-dp-ext-buffers", &allocateExternal, sizeof (allocateExternal));
-  const unsigned slots = kDpuPanelSlots + (allocateExternal == 1 ? kDpuExternalSlots : 0);
+  // Cursor uses external API index 6, packed after whichever DP slots were actually allocated.
+  unsigned cursor = 0, scanout = 0;
+  PE_parse_boot_argn ("dpu-scanout", &scanout, sizeof (scanout));
+  PE_parse_boot_argn ("dpu-hw-cursor", &cursor, sizeof (cursor));
+  PE_parse_boot_argn ("hc", &cursor, sizeof (cursor));
+  gDpuCursor = scanout == 2 && cursor == 1;
+  gDpuExternalCount = allocateExternal == 1 ? kDpuExternalSlots : 0;
+  const unsigned slots = kDpuPanelSlots + gDpuExternalCount + unsigned (gDpuCursor);
   const size_t bytes = (2 + slots * kDpuSlotTables) * 4096;
   IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
     kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
@@ -2267,7 +2275,9 @@ extern "C" uint32_t native_ufs_dpu_map (unsigned slot, const uint64_t *pages, un
 // External slots 0..5 follow the panel range; only allocated with uke-dp-ext-buffers=1.
 extern "C" uint32_t uke_ufs_dpu_map_external (unsigned slot, const uint64_t *pages, unsigned count)
 {
-  return slot < kDpuExternalSlots ? mapDpuSlot (kDpuPanelSlots + slot, pages, count) : 0;
+  if (slot == kDpuExternalSlots && gDpuCursor && count <= 512)
+    return mapDpuSlot (kDpuPanelSlots + gDpuExternalCount, pages, count);
+  return slot < gDpuExternalCount ? mapDpuSlot (kDpuPanelSlots + slot, pages, count) : 0;
 }
 
 extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)

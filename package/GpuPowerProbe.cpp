@@ -1867,7 +1867,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned activeFloorCfg = bootArg("sheng-gpu-dcvs-active", bootArg("gpu-dcvs-active", 6));
     if (activeFloorCfg < floor) activeFloorCfg = floor;
     if (activeFloorCfg > kGpuTop) activeFloorCfg = kGpuTop;
-    unsigned idleMs = bootArg("sheng-gpu-dcvs-idle-ms", bootArg("gpu-dcvs-idle-ms", 400));
+    unsigned idleMs = bootArg("sheng-gpu-dcvs-idle-ms", bootArg("gpu-dcvs-idle-ms", 200));
     if (idleMs < 80) idleMs = 80;
     if (idleMs > 5000) idleMs = 5000;
     unsigned maxC = bootArg("sheng-gpu-dcvs-max-c", bootArg("gpu-dcvs-max-c", 95));
@@ -1900,7 +1900,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned spanAt = 0, keptAt = 0, spanActive = 0;
     uint32_t seen = 0, seenBusy = 0, seenFaint = 0, seenRing = 0, longestUs = 0, longestMHz = 0;
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
-    nanoseconds_to_absolutetime((uint64_t)bootArg("sheng-gpu-dcvs-boost-ms", bootArg("gpu-dcvs-boost-ms", 600)) * 1000000, &boostAbs);
+    nanoseconds_to_absolutetime((uint64_t)bootArg("sheng-gpu-dcvs-boost-ms", bootArg("gpu-dcvs-boost-ms", 200)) * 1000000, &boostAbs);
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
     auto hidActivity = []() -> uint32_t {
         uint32_t c = native_hid_input_events[6];

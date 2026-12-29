@@ -1062,7 +1062,7 @@ extern "C" void sheng_cpufreq_poll(void) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 691, eMinMHz = 576, boostMs = 1200, frameMs = 400, framePct = 85, hidBoost = 1;
+    unsigned mode = 0, capMHz = 0, minMHz = 691, eMinMHz = 576, boostMs = 350, frameMs = 200, framePct = 85, hidBoost = 1;
     unsigned boostEn = 1, boostMaxC = 85, boostResumeC = 0, memBcmEn = 1;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
