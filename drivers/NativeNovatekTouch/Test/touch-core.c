@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified for the muyu host tests to check raw and filtered motion separately.
 #include "../NvtTouchCore.h"
 #include <assert.h>
 #include <math.h>
@@ -44,10 +45,19 @@ int main(void){
             assert(abs(c[0].y-nvt_touch_row_center(20)*NVT_SUPER_RESOLUTION)<120);
             if(!id)id=c[0].tracking_id;assert(c[0].tracking_id==id&&c[0].slot>=0);}
     }
-    // Sub-pixel position: a blob between columns 30 and 31 lands between their centres.
-    base_frame(f,2);blob(f,20.0,30.5,900,1.3);int n=feed(f,c,12);assert(n==1);
+    // The raw centroid moves immediately. The low-pass output follows over several scans.
     int lo=nvt_touch_column_center(30)*NVT_SUPER_RESOLUTION,hi=nvt_touch_column_center(31)*NVT_SUPER_RESOLUTION;
-    assert(c[0].x>lo+100&&c[0].x<hi-100&&c[0].tracking_id==id);
+    int n,prior=c[0].x;
+    for(int frame=0;frame<3;++frame){
+        base_frame(f,2);blob(f,20.0,30.5,900,1.3);n=feed(f,c,12);
+        assert(n==1&&c[0].tracking_id==id);
+        assert(c[0].slot>=0&&c[0].slot<NVT_SLOTS);
+        int raw=core.slots[c[0].slot].x;
+        assert(raw>lo+100&&raw<hi-100);
+        assert(c[0].x>prior&&c[0].x<raw);
+        prior=c[0].x;
+    }
+    assert(c[0].x>lo+100&&c[0].x<hi-100);
     // Lift, then a new touch gets a new tracking id (not reported on its first frame).
     base_frame(f,2);assert(feed(f,c,12)==0);
     base_frame(f,2);blob(f,10.0,10.0,900,1.3);assert(feed(f,c,12)==0);
