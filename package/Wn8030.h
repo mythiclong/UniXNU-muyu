@@ -104,6 +104,12 @@ int wn8030_next(const uint8_t frame[WN8030_FRAME_BYTES], unsigned *cursor, Wn803
 void wn8030_keyboard_report(uint16_t *held, const uint8_t in[WN8030_KEYBOARD_REPORT],
                            uint8_t out[WN8030_KEYBOARD_REPORT]);
 
+/* Use the original Fn flag, before number-row conversion. Filter the mapped
+ * report in place and return newly pressed backlight keys (Space, Up, Down
+ * in bits 0..2). Clear held alongside the number-row state on input loss. */
+uint8_t wn8030_backlight_hotkeys(uint8_t *held, int fn_down,
+                                 uint8_t report[WN8030_KEYBOARD_REPORT]);
+
 /* Reports Y in the OS coordinate direction. Contacts marked as palms keep
  * their ID and are reported as lifted. Returns the number lifted. */
 unsigned wn8030_touchpad_report(const uint8_t in[WN8030_TOUCHPAD_REPORT],
