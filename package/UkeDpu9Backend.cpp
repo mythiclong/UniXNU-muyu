@@ -35,6 +35,8 @@
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+#else
+#include "../drivers/Adreno740/tests/XnuMemoryFixture.h"
 #endif
 
 namespace {
@@ -102,6 +104,7 @@ constexpr uint32_t encodeMainlineFetchConfig(uint32_t hbb) {
 }
 
 extern "C" void syncUbwcDiag(void);
+extern "C" unsigned native_adreno_dpu_ubwc_mode(void);
 constexpr uint32_t kSsppRec1SrcSize   = 0x0160u;
 constexpr uint32_t kSsppRec1OutSize   = 0x0164u;
 constexpr uint32_t kSsppRec1SrcXy     = 0x0168u;
@@ -213,7 +216,7 @@ uint32_t kFdtHbb(void *) {
             }
         }
         entry->release();
-        if (hbb >= 14u && hbb <= 16u) return hbb;
+        if (prop) return hbb ? hbb : UINT32_MAX;
     }
     return 0u;
 }
@@ -321,7 +324,8 @@ static bool validateAndPlan(const Dpu9State &st, const native_dpu::LayerDesc *la
             if (!sm8550_dpu9::decodePixelFormat(L.format, 0u, st.defaultBgraFmt, st.defaultBgraPat, pf))
                 return false;
             if (L.ubwc.active) {
-                if (!sm8550_dpu9::ubwcCovers(L.ubwc.totalBytes, L.ubwc.pixelOffset, L.ubwc.pixelPitch,
+                if (!st.ubwcReady || !native_adreno_dpu_ubwc_mode() || L.format != native_dpu::kFmtBgra8 ||
+                    !sm8550_dpu9::ubwcCovers(L.ubwc.totalBytes, L.ubwc.pixelOffset, L.ubwc.pixelPitch,
                                              L.ubwc.flagPitch, uint64_t(L.geom.sx) + L.geom.sw,
                                              uint64_t(L.geom.sy) + L.geom.sh))
                     return false;
@@ -471,10 +475,11 @@ static void programPipeFull(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
     programPipeAddresses(st, a, L);
 }
 
-static void programCtl0Mixers(Dpu9State &st, const sm8550_dpu9::rm::Plan &plan, bool blank) {
+static void programCtl0Mixers(Dpu9State &st, const sm8550_dpu9::rm::Plan &plan, bool blank,
+                              uint32_t cursorMask = 0, uint32_t cursorFlush = 0) {
     const uint32_t ctl = sm8550_dpu9::ctlBase(0u);
     uint32_t fetchActive = 0u;
-    uint32_t flushMask = kCtlFlushLm0 | kCtlFlushLm1;
+    uint32_t flushMask = kCtlFlushLm0 | kCtlFlushLm1 | cursorFlush;
 
     for (unsigned s = 0; s < st.topo.mixers; ++s) {
         uint32_t ext[5] = {};
@@ -490,6 +495,13 @@ static void programCtl0Mixers(Dpu9State &st, const sm8550_dpu9::rm::Plan &plan, 
                 fetchActive |= sm8550_dpu9::rm::fetchActiveBit(a.pipe);
                 flushMask |= sm8550_dpu9::rm::ctlFlushBit(a.pipe);
             }
+        }
+        // Rebuilding the desktop layout (including linear/UBWC transitions)
+        // must preserve the cursor even if this swap only updates the desktop.
+        if (cursorMask & (1u << s)) {
+            const unsigned pipe = sm8550_dpu9::kVigCount + s;
+            sm8550_dpu9::rm::encodeStage(pipe, 0, 6, ext);
+            fetchActive |= sm8550_dpu9::rm::fetchActiveBit(pipe);
         }
         st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayer0 + s * 4u,    ext[0]);
         st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt0 + s * 4u, ext[1]);
@@ -528,10 +540,10 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     const uint32_t decVer = st->io.rdMdss(st->io.cookie, kMdssUbwcDecHwVer);
     const uint32_t fdtHbb = st->io.fdtHbb ? st->io.fdtHbb(st->io.cookie) : 0u;
     // Match ianchb/sm8550-mainline ubwc_config.c (sm8550 = ubwc_4_0_hbb16) and GpuPowerProbe.cpp (hbb=16).
-    const uint32_t hbb = (fdtHbb >= 14u && fdtHbb <= 16u) ? fdtHbb : sm8550_dpu9::kUbwcDefaultHbb;
+    const uint32_t hbb = fdtHbb ? fdtHbb : sm8550_dpu9::kUbwcDefaultHbb;
     st->ubwc = {sm8550_dpu9::kUbwcVersion, hbb, sm8550_dpu9::kUbwcDefaultSwizzle, 1u, 1u, sm8550_dpu9::kUbwcMinAccLength};
     st->ubwcErrors.reset();
-    st->ubwcReady = false;
+    __atomic_store_n(&st->ubwcReady, false, __ATOMIC_RELEASE);
     st->ubwcPipeMask = 0u;
     st->ubwcDecVer = decVer;
     st->ubwcMdss144 = st->io.rdMdss(st->io.cookie, kMdssUbwcStaticReg);
@@ -540,7 +552,7 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
 
     // Configure global MDSS UBWC 4.0 decoder registers per mainline msm_mdss_6x_setup_ubwc()
     // with readback verification and rollback on mismatch.
-    if ((decVer >> 24) == 0x40u) {
+    if ((decVer >> 24) == 0x40u && hbb == 16u && st->ubwc.swizzle == 6u) {
         const uint32_t bootRegs[3] = {st->ubwcMdss144, st->ubwcCtrl2, st->ubwcPred};
         const uint32_t targetRegs[3] = {
             encodeMainlineMdssUbwcStatic(st->ubwc.swizzle, hbb, true, true),
@@ -551,7 +563,7 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
                                 bootRegs[1] == targetRegs[1] &&
                                 bootRegs[2] == targetRegs[2]);
         if (alreadyOk) {
-            st->ubwcReady = true;
+            __atomic_store_n(&st->ubwcReady, true, __ATOMIC_RELEASE);
         } else {
             st->io.wrMdss(st->io.cookie, kMdssUbwcStaticReg, targetRegs[0]);
             st->io.wrMdss(st->io.cookie, kMdssUbwcCtrl2Reg, targetRegs[1]);
@@ -564,7 +576,7 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
                 st->ubwcMdss144 = rb0;
                 st->ubwcCtrl2 = rb1;
                 st->ubwcPred = rb2;
-                st->ubwcReady = true;
+                __atomic_store_n(&st->ubwcReady, true, __ATOMIC_RELEASE);
             } else {
                 st->io.wrMdss(st->io.cookie, kMdssUbwcStaticReg, bootRegs[0]);
                 st->io.wrMdss(st->io.cookie, kMdssUbwcCtrl2Reg, bootRegs[1]);
@@ -601,7 +613,7 @@ static void dpu9Stop(void *ctx) {
     if (!st) return;
     st->started = false;
     st->hasLayout = false;
-    st->ubwcReady = false;
+    __atomic_store_n(&st->ubwcReady, false, __ATOMIC_RELEASE);
     st->ubwcPipeMask = 0u;
     st->pendingFlushMask = 0u;
     for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) {
@@ -625,16 +637,31 @@ static bool dpu9CanScanout(void *ctx, const native_dpu::LayerDesc *layers, uint3
     return validateAndPlan(*st, layers, layerCount, plan);
 }
 
+static bool reserveScanout(Dpu9State &,const native_dpu::LayerDesc *,uint32_t);
+
 static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount,
                         bool fastFlip, uint64_t *outLatchHint) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st || !st->started) return false;
 
+    if (!layers || !layerCount || layerCount > native_dpu::kMaxLayers) return false;
+    for (unsigned i = 0; i < layerCount; ++i)
+        if (layers[i].active && layers[i].ubwc.active && !native_adreno_dpu_ubwc_mode()) return false;
+    const uint32_t cursorMask = layerCount == 1 ? layers[0].cursorMask & 3u : 0u;
+    const uint32_t cursorFlush = layerCount == 1 ? layers[0].cursorFlush &
+        ((3u << 11) | kCtlFlushLm0 | kCtlFlushLm1 | (1u << 17)) : 0u;
     const native_dpu::FetchLayout nextLayout = native_dpu::FetchLayout::fromLayers(layers, layerCount);
     const bool reusePlan = fastFlip && st->hasLayout && !st->blanked && st->lastLayout.matches(nextLayout);
 
+    sm8550_dpu9::rm::Plan plan{};
+    if (!reusePlan && !validateAndPlan(*st, layers, layerCount, plan)) return false;
+
+    // Validate the exact committed registration and reserve its pages in one
+    // critical section. An invalidate after reservation cannot unpin this slot.
+    if (!reserveScanout(*st,layers,layerCount)) return false;
+
     if (reusePlan) {
-        uint32_t flushMask = 0u;
+        uint32_t flushMask = cursorFlush;
         for (unsigned i = 0; i < st->lastPlan.count; ++i) {
             const auto &a = st->lastPlan.items[i];
             programPipeAddresses(*st, a, layers[a.layer]);
@@ -646,30 +673,17 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
         st->pendingFlushMask = flushMask;
         ++st->fastFlips;
     } else {
-        sm8550_dpu9::rm::Plan plan{};
-        if (!validateAndPlan(*st, layers, layerCount, plan)) return false;
         for (unsigned i = 0; i < plan.count; ++i) {
             const auto &a = plan.items[i];
             programPipeFull(*st, a, layers[a.layer]);
         }
-        programCtl0Mixers(*st, plan, false);
+        programCtl0Mixers(*st, plan, false, cursorMask, cursorFlush);
         st->lastPlan = plan;
         st->lastLayout = nextLayout;
         st->hasLayout = true;
         st->blanked = false;
         ++st->fullPrograms;
     }
-
-    // Track staged surface keys so pollLatched promotes them to live scanout keys.
-    st->stagedKeyCount = 0u;
-    for (uint32_t i = 0; i < layerCount && st->stagedKeyCount < native_dpu::kMaxLayers; ++i) {
-        if (!layers[i].active) continue;
-        st->stagedKeys[st->stagedKeyCount++] = layers[i].surface;
-        const uint64_t key = layers[i].surface.first ? layers[i].surface.first : layers[i].iova;
-        st->waitCoord.setLiveSlot(st->stagedKeyCount - 1u, key);
-    }
-    for (uint32_t i = st->stagedKeyCount; i < native_dpu::kMaxLayers; ++i)
-        st->waitCoord.setLiveSlot(i, 0u);
 
     // Observe & W1C clear per-pipe UBWC error status on active pipes.
     for (unsigned i = 0; i < st->lastPlan.count; ++i) {
@@ -699,11 +713,8 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
     if (blankOn) {
         programCtl0Mixers(*st, st->lastPlan, true);
         st->blanked = true;
-        for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) {
-            st->waitCoord.setLiveSlot(i, 0u);
-            st->latchedCoord.setLiveSlot(i, 0u);
-        }
-        st->liveKeyCount = 0u;
+        // Keep the old frame busy until the blank flush actually latches.
+        for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) st->waitCoord.setLiveSlot(i, 0u);
         st->stagedKeyCount = 0u;
     } else {
         st->blanked = false;
@@ -800,10 +811,11 @@ const NativeDpuBackendOps gShengDpu9Ops = {
         native_dpu::kCap10BitL10r |
         native_dpu::kCapFp16Rgha |
         native_dpu::kCapUbwcDirect |
+        native_dpu::kCapUbwcCompanion |
         native_dpu::kCapFastFlip |
         native_dpu::kCapSmmuLeafAudit |
         native_dpu::kCapDynamicRefresh |
-        native_dpu::kCapVfpDcs,
+        native_dpu::kCapVfpDcs | native_dpu::kCapCursorFlush,
     "sm7675-dpu9-uke",
     &gDpu9,
     dpu9Start,
@@ -834,78 +846,158 @@ constexpr unsigned kScanoutMaxSlots = 8u;
 
 struct UbwcRegistryEntry {
     uint64_t physical = 0u;
-    void *compDesc = nullptr;
+    IOMemoryDescriptor *compDesc = nullptr;
     uint32_t totalBytes = 0u;
     uint32_t pixelOffset = 0u;
     uint32_t pixelPitch = 0u;
     uint32_t flagPitch = 0u;
     uint32_t users = 0u;
+    uint64_t owner = 0, generation = 0, compPa = 0, serial = 0;
+    bool ready = false;
+
+    bool matches(uint64_t pa, uint32_t bytes, uint32_t off, uint32_t pitch, uint32_t flags) const {
+        return compPa == pa && totalBytes == bytes && pixelOffset == off &&
+               pixelPitch == pitch && flagPitch == flags;
+    }
 };
 
 UbwcRegistryEntry gUbwcEntries[kUbwcMaxEntries];
 uint64_t gScanoutSlotPa[kScanoutMaxSlots];
-uint32_t gUbwcEntryCount = 0u;
+uint64_t gUbwcSerial;
 #ifndef SHENG_DPU9_HOST_TEST
 IOLock *gUbwcLock = nullptr;
-
-void ubwcLock() {
-    if (!gUbwcLock) return;
-    IOLockLock(gUbwcLock);
-}
-void ubwcUnlock() {
-    if (!gUbwcLock) return;
-    IOLockUnlock(gUbwcLock);
-}
 #else
-void ubwcLock() {}
-void ubwcUnlock() {}
+IOLock gHostLock;
+IOLock *gUbwcLock = &gHostLock;
 #endif
+extern "C" volatile uint32_t native_dpu9_ubwc_diag[16];
+enum { Entries=8, Pending=10, Ready, Commits, Invalidates, Queries, Mismatches };
+void countUbwc(unsigned index, int delta=1) {
+    __atomic_fetch_add(native_dpu9_ubwc_diag+index, uint32_t(delta), __ATOMIC_RELAXED);
+}
+UbwcRegistryEntry *findUbwcLocked(uint64_t anchor) {
+    if (anchor) for (auto &e : gUbwcEntries) if (e.physical == anchor) return &e;
+    return nullptr;
+}
 
-bool ubwcStoreEntry(uint64_t physical, void *compDesc, uint32_t totalBytes,
-                    uint32_t pixelOffset, uint32_t pixelPitch, uint32_t flagPitch) {
-    if (!physical || (physical & 4095u) ||
+static bool reserveScanout(Dpu9State &state,const native_dpu::LayerDesc *layers,uint32_t layerCount) {
+    auto *st = &state;
+    bool compressed = false;
+    for (unsigned i=0; i<layerCount; ++i) compressed |= layers[i].active && layers[i].ubwc.active;
+    if (compressed) {
+        if (!gUbwcLock) return false;
+        IOLockLock(gUbwcLock);
+        for (unsigned i=0; i<layerCount; ++i) {
+            const auto &layer = layers[i];
+            const auto &u = layer.ubwc;
+            if (!layer.active || !u.active) continue;
+            bool valid = false;
+            for (const auto &e : gUbwcEntries) {
+                if (!e.physical || !e.ready || e.serial != layer.surface.mappingSerial) continue;
+                valid = native_adreno_dpu_ubwc_mode() && !layer.video.enabled() &&
+                    (e.compDesc ? e.compPa : e.physical) == layer.surface.first &&
+                    e.matches(e.compPa,u.totalBytes,u.pixelOffset,u.pixelPitch,u.flagPitch);
+                break;
+            }
+            if (!valid) {
+                countUbwc(Mismatches);
+                IOLockUnlock(gUbwcLock);
+                return false;
+            }
+        }
+    }
+    // Track staged surface keys so pollLatched promotes them to live scanout keys.
+    st->stagedKeyCount = 0u;
+    for (uint32_t i = 0; i < layerCount && st->stagedKeyCount < native_dpu::kMaxLayers; ++i) {
+        if (!layers[i].active) continue;
+        st->stagedKeys[st->stagedKeyCount++] = layers[i].surface;
+        const uint64_t key = layers[i].surface.first ? layers[i].surface.first : layers[i].iova;
+        st->waitCoord.setLiveSlot(st->stagedKeyCount - 1u, key);
+    }
+    for (uint32_t i = st->stagedKeyCount; i < native_dpu::kMaxLayers; ++i)
+        st->waitCoord.setLiveSlot(i, 0u);
+
+    if (compressed) IOLockUnlock(gUbwcLock);
+    return true;
+}
+
+// All descriptor references are acquired before publication. Never prepare,
+// complete or drop a potentially final reference with the registry lock held.
+bool ubwcStoreEntry(uint64_t physical, void *desc, uint32_t totalBytes,
+                    uint32_t pixelOffset, uint32_t pixelPitch, uint32_t flagPitch,
+                    uint64_t owner=0, uint64_t gen=0) {
+    if (!gUbwcLock || !native_adreno_dpu_ubwc_mode() || !physical || (physical & 4095u) ||
         !sm8550_dpu9::ubwcCovers(totalBytes, pixelOffset, pixelPitch, flagPitch, pixelPitch / 4u, 1u))
         return false;
-#ifndef SHENG_DPU9_HOST_TEST
+    auto *comp = static_cast<IOMemoryDescriptor *>(desc);
+    IOByteCount length = 0;
+    const uint64_t pa = comp ? comp->getPhysicalSegment(0, &length, kIOMemoryMapperNone) : 0;
+    if (comp && (!pa || pa == physical || !length || (pa & 4095u) || comp->getLength() < totalBytes)) return false;
+    IOMemoryDescriptor *old = nullptr;
+    IOLockLock(gUbwcLock);
+    const bool ok = [&]() {
+        UbwcRegistryEntry *slot = nullptr, *empty = nullptr;
+        for (auto &e : gUbwcEntries) {
+            if (!e.physical) { if (!empty) empty = &e; continue; }
+            if (owner && owner == e.owner && gen == e.generation && comp != e.compDesc) return false;
+            if (e.physical == physical) slot = &e;
+            else if ((comp && (e.compDesc == comp || e.compPa == pa || e.physical == pa)) ||
+                     e.compPa == physical) return false;
+        }
+        if (slot) {
+            if (owner != slot->owner || gen < slot->generation) return false;
+            if (gen == slot->generation) {
+                if (slot->compDesc != comp || !slot->matches(pa,totalBytes,pixelOffset,pixelPitch,flagPitch) ||
+                    slot->users == UINT32_MAX) return false;
+                if (!comp) ++slot->users;
+                return true; // exact replay preserves Ready
+            }
+            old = slot->compDesc;
+            countUbwc(slot->ready ? Ready : Pending, -1);
+        } else {
+            if (!empty) return false;
+            slot = empty;
+            countUbwc(Entries);
+        }
+        if (comp) { comp->retain(); countUbwc(owner ? Pending : Ready); }
+        if (!++gUbwcSerial) ++gUbwcSerial;
+        *slot = {physical,comp,totalBytes,pixelOffset,pixelPitch,flagPitch,1u,owner,gen,pa,gUbwcSerial,!owner};
+        return true;
+    }();
+    IOLockUnlock(gUbwcLock);
+    if (old) old->release();
+    if (!ok) countUbwc(Mismatches);
+    return ok;
+}
+
+// Legacy by-anchor cleanup must never invalidate a foreign owned generation.
+enum class Removal { Direct, Legacy, Descriptor, Owned };
+bool removeUbwc(Removal kind, uint64_t anchor, void *desc, uint64_t owner=0, uint64_t gen=0) {
     if (!gUbwcLock) return false;
-#endif
-    bool ok = false;
-    bool addedComp = false;
-    ubwcLock();
-    int emptyIdx = -1;
-    bool matched = false;
-    for (unsigned i = 0; i < kUbwcMaxEntries; ++i) {
-        auto &e = gUbwcEntries[i];
-        if (!e.physical) {
-            if (emptyIdx < 0) emptyIdx = int(i);
-            continue;
+    IOMemoryDescriptor *old = nullptr;
+    bool found = false;
+    IOLockLock(gUbwcLock);
+    for (auto &e : gUbwcEntries) {
+        if (!e.physical || (kind != Removal::Descriptor && anchor != e.physical)) continue;
+        if (kind == Removal::Descriptor && (!desc || e.compDesc != desc)) continue;
+        if (kind == Removal::Direct && e.compDesc) continue;
+        if (kind == Removal::Legacy && (!e.compDesc || e.owner)) continue;
+        if (kind == Removal::Owned && (!owner || owner != e.owner || gen != e.generation || desc != e.compDesc)) continue;
+        found = true;
+        if (--e.users) break;
+        old = e.compDesc;
+        if (old) {
+            countUbwc(e.ready ? Ready : Pending, -1);
+            countUbwc(Invalidates);
         }
-        if (e.physical != physical) {
-            if (compDesc && e.compDesc == compDesc) { matched = true; break; }
-            continue;
-        }
-        matched = true;
-        if (e.compDesc == compDesc && e.totalBytes == totalBytes &&
-            e.pixelOffset == pixelOffset && e.pixelPitch == pixelPitch &&
-            e.flagPitch == flagPitch && e.users != UINT32_MAX) {
-            if (!e.compDesc) ++e.users;
-            ok = true;
-        }
+        countUbwc(Entries,-1);
+        e = {};
         break;
     }
-    if (!matched && emptyIdx >= 0) {
-        auto &e = gUbwcEntries[emptyIdx];
-        e = {physical, compDesc, totalBytes, pixelOffset, pixelPitch, flagPitch, 1u};
-        ++gUbwcEntryCount;
-        addedComp = (compDesc != nullptr);
-        ok = true;
-    }
-    ubwcUnlock();
-#ifndef SHENG_DPU9_HOST_TEST
-    if (addedComp && compDesc) static_cast<IOMemoryDescriptor *>(compDesc)->retain();
-#endif
-    (void)addedComp;
-    return ok;
+    IOLockUnlock(gUbwcLock);
+    if (old) old->release();
+    if (!found && kind == Removal::Owned) countUbwc(Mismatches);
+    return found;
 }
 
 } // namespace
@@ -916,7 +1008,8 @@ extern "C" {
 volatile int32_t native_dpu9_stats[8];
 // [0] ready, [1] decVer, [2] mdss144, [3] ctrl2, [4] pred,
 // [5] ubwcFlips, [6] uerrEvents, [7] lastErr, [8] regEntries, [9] hbb
-volatile uint32_t native_dpu9_ubwc_diag[10];
+// [10..15] pending, ready companions, commits, invalidations, queries, mismatches
+volatile uint32_t native_dpu9_ubwc_diag[16];
 volatile int32_t native_dpu9_ubwc_mode = 0;
 
 void syncUbwcDiag(void) {
@@ -935,7 +1028,6 @@ void syncUbwcDiag(void) {
     native_dpu9_ubwc_diag[5] = gDpu9.ubwcFlips;
     native_dpu9_ubwc_diag[6] = gDpu9.ubwcErrors.totalEvents;
     native_dpu9_ubwc_diag[7] = gDpu9.ubwcErrors.lastMask;
-    native_dpu9_ubwc_diag[8] = __atomic_load_n(&gUbwcEntryCount, __ATOMIC_RELAXED);
     native_dpu9_ubwc_diag[9] = gDpu9.ubwc.highestBankBit;
 }
 
@@ -943,8 +1035,12 @@ bool native_dpu_ubwc_ready(void) {
     return __atomic_load_n(&gDpu9.ubwcReady, __ATOMIC_ACQUIRE);
 }
 
+unsigned native_adreno_dpu_ubwc_mode(void) {
+    return native_dpu_ubwc_ready() ? unsigned(__atomic_load_n(&native_dpu9_ubwc_mode, __ATOMIC_ACQUIRE)) : 0u;
+}
+
 bool native_adreno_dpu_ubwc_ready(void) {
-    return native_dpu_ubwc_ready();
+    return native_adreno_dpu_ubwc_mode() != 0u;
 }
 
 void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) {
@@ -959,137 +1055,120 @@ bool native_adreno_is_dpu_scanout_surface(uint64_t first_pa) {
     return false;
 }
 
-bool native_adreno_note_ubwc_surface(uint64_t first_pa, uint32_t bytes,
-                                     uint32_t m0, uint32_t m1, uint32_t m2) {
-    const bool ok = ubwcStoreEntry(first_pa, nullptr, bytes, m0, m1, m2);
-    syncUbwcDiag();
+bool native_adreno_ubwc_companion_state_ready(void) {
+    return gUbwcLock != nullptr;
+}
+
+bool native_adreno_note_ubwc_surface(uint64_t pa, uint32_t bytes, uint32_t off, uint32_t pitch, uint32_t flags) {
+    return ubwcStoreEntry(pa,nullptr,bytes,off,pitch,flags);
+}
+
+bool native_adreno_note_ubwc_companion(uint64_t anchor, void *desc, uint32_t bytes,
+                                       uint32_t off, uint32_t pitch, uint32_t flags) {
+    return desc && ubwcStoreEntry(anchor,desc,bytes,off,pitch,flags);
+}
+
+bool native_adreno_note_ubwc_companion_pending_owned(uint64_t owner, uint64_t anchor, void *desc,
+        uint32_t bytes, uint32_t off, uint32_t pitch, uint32_t flags, uint64_t gen) {
+    return owner && gen && desc && ubwcStoreEntry(anchor,desc,bytes,off,pitch,flags,owner,gen);
+}
+
+bool native_adreno_commit_ubwc_companion_owned(uint64_t owner, uint64_t anchor, void *desc, uint64_t gen) {
+    if (!gUbwcLock || !native_adreno_dpu_ubwc_mode()) return false;
+    IOLockLock(gUbwcLock);
+    auto *e = findUbwcLocked(anchor);
+    const bool ok = e && owner && gen && desc && e->owner == owner && e->generation == gen && e->compDesc == desc;
+    if (ok && !e->ready) {
+        e->ready = true;
+        countUbwc(Pending,-1);
+        countUbwc(Ready);
+        countUbwc(Commits);
+    }
+    IOLockUnlock(gUbwcLock);
+    if (!ok) countUbwc(Mismatches);
     return ok;
 }
 
-bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *companion_desc,
-                                       uint32_t bytes, uint32_t m0, uint32_t m1, uint32_t m2) {
-    const bool ok = companion_desc && ubwcStoreEntry(anchor_pa, companion_desc, bytes, m0, m1, m2);
-    syncUbwcDiag();
+bool native_adreno_ubwc_companion_ready(uint64_t anchor, uint64_t compPa, uint32_t bytes,
+                                        uint32_t off, uint32_t pitch, uint32_t flags) {
+    if (!gUbwcLock || !native_adreno_dpu_ubwc_mode()) return false;
+    countUbwc(Queries);
+    IOLockLock(gUbwcLock);
+    const auto *e = findUbwcLocked(anchor);
+    const bool ok = e && e->ready && e->compDesc && e->matches(compPa,bytes,off,pitch,flags);
+    IOLockUnlock(gUbwcLock);
+    if (!ok) countUbwc(Mismatches);
     return ok;
 }
 
-void native_adreno_clear_ubwc_surface(uint64_t first_pa) {
-    if (!first_pa) return;
-#ifndef SHENG_DPU9_HOST_TEST
-    if (!gUbwcLock) return;
-#endif
-    ubwcLock();
-    for (auto &e : gUbwcEntries) {
-        if (e.physical == first_pa && !e.compDesc && e.users) {
-            if (!--e.users) { e = {}; if (gUbwcEntryCount) --gUbwcEntryCount; }
-            break;
-        }
-    }
-    ubwcUnlock();
-    syncUbwcDiag();
+bool native_adreno_invalidate_ubwc_companion_owned(uint64_t owner, uint64_t anchor, void *desc, uint64_t gen) {
+    return removeUbwc(Removal::Owned,anchor,desc,owner,gen);
+}
+void native_adreno_clear_ubwc_surface(uint64_t pa) { removeUbwc(Removal::Direct,pa,nullptr); }
+void native_adreno_clear_ubwc_by_anchor(uint64_t pa) { removeUbwc(Removal::Legacy,pa,nullptr); }
+void native_adreno_clear_ubwc_by_companion(void *desc) { removeUbwc(Removal::Descriptor,0,desc); }
+
+// Serial zero means a linear anchor. Pending entries never expose a companion.
+bool native_dpu_ubwc_binding_matches(uint64_t anchor, const IOMemoryDescriptor *desc, uint64_t serial) {
+    if (!gUbwcLock || !anchor) return !serial;
+    IOLockLock(gUbwcLock);
+    const auto *e = findUbwcLocked(anchor);
+    const bool visible = e && e->ready && native_adreno_dpu_ubwc_mode();
+    const bool ok = visible ? (e->serial == serial && e->compDesc == desc) :
+                    (!serial && !desc && (!e || e->compDesc));
+    IOLockUnlock(gUbwcLock);
+    if (!ok) countUbwc(Mismatches);
+    return ok;
 }
 
-void native_adreno_clear_ubwc_by_companion(void *companion_desc) {
-    if (!companion_desc) return;
-#ifndef SHENG_DPU9_HOST_TEST
-    if (!gUbwcLock) return;
-#endif
-    bool found = false;
-    ubwcLock();
-    for (auto &e : gUbwcEntries) {
-        if (e.compDesc == companion_desc) {
-            e = {};
-            if (gUbwcEntryCount) --gUbwcEntryCount;
-            found = true;
-            break;
-        }
+// False on prepare failure or mutation during prepare. The caller must skip
+// this frame, since treating an initialized compressed buffer as linear is unsafe.
+bool native_dpu_acquire_ubwc_binding(uint64_t anchor, IOMemoryDescriptor **out, native_dpu::UbwcBinding *binding) {
+    if (!anchor || !out || !binding) return false;
+    *out = nullptr;
+    *binding = {};
+    if (!gUbwcLock) return true;
+    IOLockLock(gUbwcLock);
+    const auto *e = findUbwcLocked(anchor);
+    IOMemoryDescriptor *comp = nullptr;
+    if (e && e->ready && native_adreno_dpu_ubwc_mode()) {
+        comp = e->compDesc;
+        if (comp) comp->retain();
+        *binding = {e->serial,{true,e->pixelOffset,e->pixelPitch,e->flagPitch,e->totalBytes}};
     }
-    ubwcUnlock();
-#ifndef SHENG_DPU9_HOST_TEST
-    if (found) static_cast<IOMemoryDescriptor *>(companion_desc)->release();
-#endif
-    (void)found;
-    syncUbwcDiag();
-}
-
-#ifndef SHENG_DPU9_HOST_TEST
-bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, IOMemoryDescriptor **out_comp,
-                                      uint32_t *out_total_bytes, uint32_t *out_pixel_offset,
-                                      uint32_t *out_pixel_pitch, uint32_t *out_flag_pitch) {
-    if (out_comp) *out_comp = nullptr;
-#else
-bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, void **out_comp,
-                                      uint32_t *out_total_bytes, uint32_t *out_pixel_offset,
-                                      uint32_t *out_pixel_pitch, uint32_t *out_flag_pitch) {
-    if (out_comp) *out_comp = nullptr;
-#endif
-    if (!anchor_pa) return false;
-#ifndef SHENG_DPU9_HOST_TEST
-    if (!gUbwcLock) return false;
-#endif
-    bool found = false;
-    void *comp = nullptr;
-    uint32_t total = 0u, off = 0u, pitch = 0u, flag = 0u;
-    ubwcLock();
-    for (const auto &e : gUbwcEntries) {
-        if (e.physical == anchor_pa) {
-            comp = e.compDesc;
-            total = e.totalBytes;
-            off = e.pixelOffset;
-            pitch = e.pixelPitch;
-            flag = e.flagPitch;
-#ifndef SHENG_DPU9_HOST_TEST
-            if (comp) static_cast<IOMemoryDescriptor *>(comp)->retain();
-#endif
-            found = true;
-            break;
-        }
+    IOLockUnlock(gUbwcLock);
+    if (comp && comp->prepare() != kIOReturnSuccess) {
+        comp->release();
+        return false;
     }
-    ubwcUnlock();
-    if (!found) return false;
-#ifndef SHENG_DPU9_HOST_TEST
-    if (comp) {
-        auto *md = static_cast<IOMemoryDescriptor *>(comp);
-        if (md->prepare() != kIOReturnSuccess) {
-            md->release();
-            return false;
-        }
+    if (!native_dpu_ubwc_binding_matches(anchor,comp,binding->serial)) {
+        if (comp) { comp->complete(); comp->release(); }
+        return false;
     }
-#endif
-#ifndef SHENG_DPU9_HOST_TEST
-    if (out_comp) *out_comp = static_cast<IOMemoryDescriptor *>(comp);
-#else
-    if (out_comp) *out_comp = comp;
-#endif
-    if (out_total_bytes) *out_total_bytes = total;
-    if (out_pixel_offset) *out_pixel_offset = off;
-    if (out_pixel_pitch) *out_pixel_pitch = pitch;
-    if (out_flag_pitch) *out_flag_pitch = flag;
-    syncUbwcDiag();
+    *out = comp;
     return true;
 }
 
-#ifndef SHENG_DPU9_HOST_TEST
-bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const IOMemoryDescriptor *comp_desc, bool cur_active) {
-#else
-bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const void *comp_desc, bool cur_active) {
-#endif
-    if (!anchor_pa) return !cur_active;
-#ifndef SHENG_DPU9_HOST_TEST
-    if (!gUbwcLock) return !cur_active;
-#endif
-    bool found = false;
-    const void *cur = nullptr;
-    ubwcLock();
-    for (const auto &e : gUbwcEntries) {
-        if (e.physical == anchor_pa) {
-            found = true;
-            cur = e.compDesc;
-            break;
-        }
-    }
-    ubwcUnlock();
-    return (found == cur_active) && (!found || cur == comp_desc);
+// Keep the original board hooks for users of the v1 display interface.
+bool native_dpu_retain_ubwc_companion(uint64_t anchor, IOMemoryDescriptor **out,
+        uint32_t *bytes, uint32_t *off, uint32_t *pitch, uint32_t *flags) {
+    native_dpu::UbwcBinding binding{};
+    if (!native_dpu_acquire_ubwc_binding(anchor,out,&binding) || !binding.layout.active) return false;
+    if (bytes) *bytes = binding.layout.totalBytes;
+    if (off) *off = binding.layout.pixelOffset;
+    if (pitch) *pitch = binding.layout.pixelPitch;
+    if (flags) *flags = binding.layout.flagPitch;
+    return true;
+}
+
+bool native_dpu_ubwc_companion_matches(uint64_t anchor, const IOMemoryDescriptor *desc, bool active) {
+    if (!gUbwcLock) return !active;
+    IOLockLock(gUbwcLock);
+    const auto *e = findUbwcLocked(anchor);
+    const bool visible = e && e->ready && native_adreno_dpu_ubwc_mode();
+    const bool ok = visible == active && (!visible || e->compDesc == desc);
+    IOLockUnlock(gUbwcLock);
+    return ok;
 }
 
 void uke_dpu9_backend_probe(void) {
@@ -1102,7 +1181,10 @@ void uke_dpu9_backend_probe(void) {
     if (!PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout)) || scanout < 2u) return;
     if (!gUbwcLock) gUbwcLock = IOLockAlloc();
     unsigned ubwcMode = 0u;
-    if (PE_parse_boot_argn("dpu-ubwc", &ubwcMode, sizeof(ubwcMode)) && ubwcMode <= 2u) {
+    unsigned optIn = 0;
+    if (!PE_parse_boot_argn("dpu-ubwc", &ubwcMode, sizeof(ubwcMode)) &&
+        PE_parse_boot_argn("nm735-ubwc", &optIn, sizeof(optIn)) && optIn == 1u) ubwcMode = 2u;
+    if (ubwcMode <= 2u) {
         __atomic_store_n(&native_dpu9_ubwc_mode, int32_t(ubwcMode), __ATOMIC_RELEASE);
     }
     if (!native_dpu_register_backend) {

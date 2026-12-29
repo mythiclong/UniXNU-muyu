@@ -112,8 +112,144 @@ static int exposed(Path &p)
     if(p.execbuf.attach(&p.vm,&p.ring))return kIOReturnBadArgument;
     return p.client.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,40);
 }
+#ifdef SHENG_DPU9_HOST_TEST
+#include "UkeDpu9Backend.cpp"
+#include "NativeAdrenoScanoutSync.h"
+extern "C" void native_dpu_scanout_released() {}
+extern "C" bool native_adreno_scanout_busy(uint64_t pa) { return dpu9ScanoutBusy(&gDpu9,pa); }
+static NativeAdrenoDisplayWakeInfo wakeSample{};
+extern "C" bool native_adreno_display_wake_info(NativeAdrenoDisplayWakeInfo *out) {
+    *out=wakeSample;return true;
+}
+extern "C" {volatile uint32_t native_adreno_scanout_waits[7];}
+namespace scanout_test {
+constexpr IOReturn kIOReturnAborted=int32_t(0xe00002ebu);
+enum {NSEC_PER_MSEC=1000000,THREAD_UNINT=0,THREAD_AWAKENED=1};
+static IOLock wakeLock;
+static struct {IOLock *wake_lock;NativeAdrenoRingClock clock;} g{&wakeLock,ringclock};
+static uint64_t now=100;
+static uint64_t mach_absolute_time() {return now;}
+static uint32_t microseconds(uint64_t a,uint64_t b) {return uint32_t((b-a)/1000);}
+static void nanoseconds_to_absolutetime(uint64_t ns,uint64_t *out) {*out=ns;}
+static void lockTimed(uint64_t *) {}
+static void unlockTimed(uint64_t *) {}
+static int IOLockSleepDeadline(IOLock *lock,void *,uint64_t deadline,int) {
+    CHECK(lock->held && deadline>now);now=deadline;return 0;
+}
+#include "HostScanout.inc"
+
+static void lifecycle() {
+    static_assert(NativeAdrenoParamsScanoutCancelReturn==512 && NativeAdrenoParamsUbwcCompanionState==4096);
+    Path p; CHECK(exposed(p)==0);
+    auto &client=p.client;
+    NativeAdrenoUserClient other;
+    CHECK(!other.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,40));
+    NativeAdrenoAbiParams params{};
+    CHECK(!client.query(&params) && (params.flags & (512|4096))==(512|4096) && !(params.flags & 3072));
+    const unsigned before=fixture.imports_live;
+    auto import=[](NativeAdrenoUserClient &c,uint64_t va) {
+        NativeAdrenoAbiBoImport req{va,16384}; NativeAdrenoAbiBoAllocReply reply{};
+        CHECK(!c.importBo(&req,reinterpret_cast<void *>(0x77),&reply));return reply.handle;
+    };
+    const auto pa=fixture.next_physical;
+    const auto anchor=import(client,0x10000000),comp=import(client,0x20000000);
+    const auto next=fixture.next_physical;
+    fixture.next_physical=pa; // foreign handles for the same two IOSurface ranges
+    CHECK(import(other,0x30000000)==anchor && import(other,0x40000000)==comp);
+    CHECK(fixture.next_physical==next);
+    auto send=[&](NativeAdrenoUserClient &c,const char *tag,uint64_t gen=0,uint32_t pitch=1024,unsigned size=0) {
+        NativeAdrenoAbiMetadata m{};m.handle=anchor;
+        NativeAdrenoAbiUbwcPending wire{{{},comp,4096,pitch,64,16384},gen};
+        memcpy(wire.layout.tag,tag,4);
+        memcpy(m.text,&wire,sizeof(wire));
+        m.bytes=tag[3]=='P'?36:tag[3]=='Q'?28:tag[3]=='0'?4:12;
+        if(m.bytes==12)memcpy(m.text+4,&gen,8);
+        if(size)m.bytes=size;
+        return c.dispatch(NativeAdrenoMethodSetMetadata,&m,sizeof(m),nullptr,0,&ringclock);
+    };
+    gDpu9.ubwcReady=true;
+    CHECK(send(client,"UBWP",11)==kIOReturnUnsupported);
+    CHECK(send(client,"UBWQ",0,1024,27)==kIOReturnBadArgument);
+    native_dpu9_ubwc_mode=2;
+    CHECK(!client.query(&params) && (params.flags & 3072)==2048);
+    CHECK(send(client,"UBWP",0)==kIOReturnBadArgument);
+    CHECK(send(client,"UBWP",11,999)==kIOReturnNoResources);
+    CHECK(!send(client,"UBWP",11));
+    CHECK(native_dpu9_ubwc_diag[10]==1 && native_dpu9_ubwc_diag[11]==0);
+    CHECK(send(client,"UBWQ")==kIOReturnNotFound);
+    IOMemoryDescriptor *held=nullptr;
+    native_dpu::UbwcBinding binding{};
+    CHECK(native_dpu_acquire_ubwc_binding(pa,&held,&binding) && !held && !binding.layout.active);
+    CHECK(send(other,"UBWP",12)==kIOReturnNoResources);
+    CHECK(send(other,"UBWR",11)==kIOReturnNotFound && send(other,"UBWI",11)==kIOReturnNotFound);
+    CHECK(!send(other,"UBW0"));
+    CHECK(send(client,"UBWR",10)==kIOReturnNotFound);
+    CHECK(!send(client,"UBWR",11) && !send(client,"UBWQ"));
+    CHECK(!send(other,"UBWQ")); // authoritative read-only foreign query
+    CHECK(send(client,"UBWQ",0,2048)==kIOReturnNotFound);
+    CHECK(!send(client,"UBWP",11) && !send(client,"UBWR",11));
+    CHECK(send(client,"UBWP",11,2048)==kIOReturnNoResources);
+    CHECK(send(client,"UBWP",10)==kIOReturnNoResources);
+    CHECK(native_dpu9_ubwc_diag[12]==1 && native_dpu9_ubwc_diag[11]==1);
+    fixture.prepare_fail=true;
+    CHECK(!native_dpu_acquire_ubwc_binding(pa,&held,&binding) && !held);
+    fixture.prepare_fail=false;
+    CHECK(native_dpu_acquire_ubwc_binding(pa,&held,&binding) && held && held->retains==3);
+    CHECK(native_dpu_ubwc_binding_matches(pa,held,binding.serial));
+    CHECK(!send(client,"UBWP",12) && !send(client,"UBWR",12));
+    CHECK(!native_dpu_ubwc_binding_matches(pa,held,binding.serial));
+    CHECK(send(client,"UBWI",11)==kIOReturnNotFound && !send(client,"UBWQ"));
+    CHECK(!send(client,"UBWI",12) && held->retains==2 && send(client,"UBWQ")==kIOReturnNotFound);
+    CHECK(!send(client,"UBWP",13));
+    native_dpu9_ubwc_mode=0;
+    CHECK(send(client,"UBWR",13)==kIOReturnUnsupported && !send(client,"UBWI",13));
+    native_dpu9_ubwc_mode=2;
+    CHECK(!send(client,"UBWP",14) && !send(client,"UBWR",14));
+
+    NativeAdrenoAbiBoMap map{comp,0x808000,3,0,2,0};NativeAdrenoAbiBoMapReply mapped{};
+    CHECK(!client.mapBo(&map,&mapped));
+    gDpu9.waitCoord.setLiveSlot(0,held->physical_base);
+    NativeAdrenoAbiSubmitManifest fixed{};
+    fixed.base.buffer_count=1;fixed.base.buffers[0]={comp,0x808000,256};
+    fixed.manifest_flags=7;fixed.access_count=1;fixed.accesses[0]={comp,0,0x80000001u,0};
+    struct {NativeAdrenoAbiSubmitManifestFlexHdr hdr;NativeAdrenoAbiSubmitBuffer ib;NativeAdrenoAbiSubmitAccess acc;}
+        flex{{1,1,7,0,0,0,0,0},fixed.base.buffers[0],fixed.accesses[0]};
+    auto dispatch=[&](unsigned method,const void *bytes,size_t length) {
+        native_adreno_scanout::ScanoutWaitState wait{};
+        NativeAdrenoAbiSubmitReply reply{};
+        const auto rc=dispatchWithScanoutWait(wait,true,&client,method,bytes,length,&reply,sizeof(reply),nullptr);
+        CHECK(!reply.fence && !cp.publish && !native_adreno_scanout_waits[4]);return rc;
+    };
+    wakeSample={0,0,NATIVE_ADRENO_DISP_WAKE_CANCEL};
+    CHECK(dispatch(19,&fixed,sizeof(fixed))==kIOReturnAborted && now==100);
+    wakeSample.gen=7;
+    CHECK(dispatch(21,&flex,sizeof(flex))==kIOReturnAborted && now==250000100);
+    wakeSample={};
+    CHECK(dispatch(19,&fixed,sizeof(fixed))==kIOReturnTimeout);
+    CHECK(native_adreno_scanout_cancel_returns==2);
+    gDpu9.waitCoord.setLiveSlot(0,0);
+    CHECK(!client.releaseAll(&ringclock,1000));
+    CHECK(held->retains==1 && !native_dpu9_ubwc_diag[8] && !native_dpu9_ubwc_diag[11]);
+    CHECK(!send(other,"UBWP",1) && !other.releaseAll(&ringclock,1000));
+    CHECK(!native_dpu9_ubwc_diag[8] && !native_dpu9_ubwc_diag[10]);
+    held->complete();held->release();
+    CHECK(fixture.imports_live==before);
+    native_dpu9_ubwc_mode=0;
+    native_adreno_scanout::ScanoutWaitState wait{};
+    wait.init(10,{0,7,NATIVE_ADRENO_DISP_WAKE_CANCEL},250,250,1500,250);
+    CHECK(wait.nextDeadlineAbs(20,{9,8,NATIVE_ADRENO_DISP_WAKE_READY},nullptr)==260 && wait.displayCancelled());
+    CHECK(wait.nextDeadlineAbs(240,{230,9,NATIVE_ADRENO_DISP_WAKE_READY},nullptr)==480 && !wait.displayCancelled());
+    CHECK(wait.nextDeadlineAbs(260,{0,0,NATIVE_ADRENO_DISP_WAKE_CONTENDED},nullptr)==480);
+    CHECK(!wait.nextDeadlineAbs(1510,{0,10,NATIVE_ADRENO_DISP_WAKE_ACTIVE},nullptr));
+    std::puts("PASS UBWP/UBWR/UBWQ/UBWI, owner isolation, teardown, scanout cancel and wake generations");
+}
+}
+#endif
 int main()
 {
+#ifdef SHENG_DPU9_HOST_TEST
+    scanout_test::lifecycle();
+#endif
     {
         NativeAdrenoUserClient unopened;
         const NativeAdrenoAbiBoMap map{1,0x800000,3,0,2,0};

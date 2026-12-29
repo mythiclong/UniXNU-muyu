@@ -31,6 +31,8 @@ def extract_method(start_marker, end_marker):
     e = text.index(end_marker, s)
     return text[s:e].replace(' override', '')
 
+cursor_methods = extract_method('    uint8_t cursorMask()', '    static void fenceWakeCallback(').replace(
+    '__asm__ volatile("dsb sy" ::: "memory");', '')
 validate_method = extract_method('    bool validateSwap(', '    // The original slot-188 caller')
 stage_method = extract_method('    void tryStageNext() {', '    void armLatchTimer(')
 kick_method = extract_method('    void kickOnce() {', '    // The GPU client reported')
@@ -120,8 +122,13 @@ struct IOMemoryDescriptor : OSObject {
         mapped = IOMemoryMap{data, 0, len, 0};
         return &mapped;
     }
+    unsigned prepares = 0;
+    bool failRead = false;
+    IOReturn prepare() { ++prepares; return 0; }
+    void complete() { assert(prepares); --prepares; }
+    void *getBytesNoCopy() { return data; }
     uint64_t readBytes(uint64_t off, void *dst, uint64_t n) const {
-        if (off > len || n > len - off) return 0;
+        if (failRead || off > len || n > len - off) return 0;
         std::memcpy(dst, static_cast<const unsigned char *>(data) + off, static_cast<size_t>(n));
         return n;
     }
@@ -155,6 +162,8 @@ static uint32_t native_legacy_panel_off;
 static uint64_t native_legacy_center_half[2];
 static uint64_t native_legacy_early_retires;
 static bool gPanelBlanked = false;
+enum { NATIVE_ADRENO_DISP_WAKE_ACTIVE, NATIVE_ADRENO_DISP_WAKE_READY, NATIVE_ADRENO_DISP_WAKE_CANCEL };
+static void displayTransition(unsigned) {}
 static void (*notifyStandby)(bool) = [](bool) {};
 static void (*waitAwake)() = [] {};
 #define sheng_display_standby_notify (*notifyStandby)
@@ -223,6 +232,9 @@ static uint64_t obsGet(unsigned) { return 0; }
 static void obsInc(unsigned, uint64_t = 1) {}
 static void obsSet(unsigned, uint64_t) {}
 
+enum CursorCounter { CursorUpdates, CursorOnlyFlips, CursorFallbacks, CursorErrors };
+static unsigned cursorCounts[4];
+static void countCursor(CursorCounter c) { ++cursorCounts[c]; }
 struct Display {
     uint32_t dispW = 3048, dispH = 2032;
     IOMemoryMap *bootMapping = nullptr;
@@ -247,15 +259,19 @@ struct Display {
     int fakeFenceTimer = 1;
     int *fenceTimer = &fakeFenceTimer;
     struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; native_dpu::UbwcInfo ubwc{}; };
+    static bool bindingCurrent(const DirectSlot &) { return true; }
     DirectSlot directSlots[4] = {};
-    // These cases cover primary-layer swaps only. An unexpected cursor call
-    // must fail the fixture rather than simulate a successful cursor update.
-    bool hwCursorOn = false, rekick = false;
-    static constexpr uint32_t kCtlFlush = 0;
-    uint32_t mdp[1] = {}, pendingFlushMask = 0, cursorStats[8] = {};
-    uint32_t mapCursorSurface(OSObject *, IOMemoryDescriptor *) { std::abort(); }
-    uint32_t programCursorDpu(bool, uint32_t, uint32_t, const uint32_t *, const int32_t *,
-                              uint32_t, uint32_t) { std::abort(); }
+    bool hwCursorOn = false, rekick = false, pendingBackend = false, hasBackendLayout = false;
+    bool cursorActive[2] = {}, cursorSuspended = false, cursorQuarantined = false;
+    static constexpr uint32_t kCtlFlush = 0x15018, kCursorBytes = 1<<20;
+    static constexpr uint32_t kDma[2] = {0x24000,0x26000}, kLm[2] = {0x44000,0x45000};
+    uint32_t *mdp = nullptr, pendingFlushMask = 0, cursorStats[8] = {};
+    uint32_t vigUbwcStatic = 0, vigFetchConfig = 0, vigQosCtrl = 0;
+    uint32_t cursorIova = 0x18000000, cursorOffset = 0;
+    IOMemoryDescriptor *cursorBuffer = nullptr;
+    void publishCursorStats() {}
+    void publishLayerCount() { assert(!hwCursorOn); }
+    bool cursorIdle() { mdp[kCtlFlush/4] = 0; return true; }
     struct E1Snapshot {} pendingE1, stagedE1;
     native_display::SnapshotPin snapshotPin;
     static inline const char scanBlank = 0;
@@ -343,6 +359,56 @@ int main() {
 
     Display d;
     d.bootMapping = &bootMap;
+
+    // Layer 1 has independent source/destination rectangles. Exercise the real
+    // work-loop cursor path with a simulated CTL and driver-owned DMA buffer.
+    {
+        Display c;
+        c.dispW=3200; c.dispH=2136; c.bootMapping=&bootMap;
+        std::vector<uint32_t> regs(0x46000/4);
+        std::vector<uint8_t> images(2*c.kCursorBytes), pixels(64*256,0x45);
+        IOMemoryDescriptor dma(images.data(), images.size()), src(pixels.data(), pixels.size());
+        FakeSurface cur(&src,64,64,256,pixels.size(),0x42475241U,0);
+        c.cursorBuffer=&dma; c.mdp=regs.data(); c.hwCursorOn=true;
+        regs[0x150fc/4]=0x30000; regs[0x15000/4]=5; regs[0x15004/4]=40;
+        const uint32_t full[4]={0,0,3200,2136}, crop[4]={4,8,40,40};
+        auto req=makeReq(nullptr,3200,2136,full,full,2,0,0,0,0,0,&cur);
+        std::memcpy(req.raw+kRequestRect0+16,crop,16);
+        auto move=[&](int x,int y,int w=40){
+            int32_t dst[4]={x,y,w,40}; std::memcpy(req.raw+kRequestRect1+16,dst,16);
+            return c.validateSwap(&req);
+        };
+        auto kick=[&](OriginalLegacySwapRequest &r){
+            c.pendingReq=&r; c.latchRequest=nullptr; c.transferred=false; c.kickOnce();
+            assert(!src.prepares && c.shownSlot==0 && !c.flipCalls);
+        };
+        gC={};
+        assert(!move(0,0,41)); cur.fmt=0x26424741; assert(!move(0,0)); cur.fmt=0x42475241;
+        cur.stride=65536; assert(!move(0,0)); cur.stride=256;
+        assert(move(1580,-2)); kick(req);
+        assert(c.cursorMask()==3 && regs[0x150fc/4]==0x30003 && c.latchRequest==&req);
+        assert(regs[0x24008/4]==(10u<<16|4) && regs[0x26008/4]==(10u<<16|24));
+        assert(regs[0x24000/4]==(38u<<16|20) && regs[0x26010/4]==0);
+        assert((c.pendingFlushMask&(3u<<11))==(3u<<11) && !(c.pendingFlushMask&3));
+        assert(images[c.kCursorBytes]==0x45 && gC.flushCalls==1);
+        pixels[0]=0x92; assert(move(1600,2126)); kick(req);
+        assert(c.cursorMask()==2 && regs[0x26000/4]==(10u<<16|40));
+        assert(images[c.kCursorBytes]==0x45 && images[0]==0x92 && gC.flushCalls==2);
+        assert(move(-10,0)); kick(req); assert(c.cursorMask()==1 && regs[0x24008/4]==(8u<<16|14));
+        auto hide=makeReq(nullptr,3200,2136,full,full,2,2,0);
+        assert(c.validateSwap(&hide)); kick(hide);
+        assert(!c.cursorMask() && regs[0x150fc/4]==0x30000 && regs[0x15000/4]==5 && regs[0x15004/4]==40);
+        assert(cursorCounts[CursorOnlyFlips]==4 && cursorCounts[CursorUpdates]==4);
+        assert(c.validateSwap(&hide)); kick(hide); assert(c.retireCalls==1 && !c.latchRequest);
+        assert(move(INT32_MAX,INT32_MIN)); kick(req); assert(!c.cursorMask() && c.retireCalls==2);
+        assert(move(100,100)); kick(req); c.cursorSuspended=true; c.resetCursor();
+        assert(!c.cursorMask() && !move(100,100)); c.cursorSuspended=false;
+        regs[0x24030/4]=0; assert(move(110,120)); kick(req); assert(regs[0x24030/4]==0x237ff);
+        src.failRead=true; assert(move(120,100)); kick(req);
+        assert(!c.hwCursorOn && !c.cursorMask() && cursorCounts[CursorErrors]==1);
+        assert(!c.validateSwap(&hide) && !gPanelBlanked && !native_legacy_panel_off);
+        std::puts("PASS: cursor crop, seam, edge, cache, DMA alternation, hide, resume and fallback");
+    }
 
     /* === 1. Native 1:1 full-frame Mode 18 (3048x2032 BGRA) fast path === */
     {
@@ -565,7 +631,7 @@ int main() {
 
 with tempfile.TemporaryDirectory(prefix='gop-scaled-swap-') as directory:
     root = Path(directory)
-    (root / 'methods.inc').write_text('\n'.join([stage_method, kick_host, retire_en_method, finish_method, validate_method]))
+    (root / 'methods.inc').write_text('\n'.join([cursor_methods, stage_method, kick_host, retire_en_method, finish_method, validate_method]))
     (root / 'test.cpp').write_text(harness)
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',

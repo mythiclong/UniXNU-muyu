@@ -1350,37 +1350,86 @@ static void leaveAdmission(Admission &entry)
     if(g.tail==&entry)g.tail=prev;
     if(!prev && g.head)IOLockWakeup(g.lock,g.head,false);
 }
-static IOReturn dispatchWithScanoutWait(const bool &live,NativeAdrenoUserClient *const &client,uint32_t method,
+static_assert(uint32_t(kIOReturnAborted) == uint32_t(NativeAdrenoScanoutCancelStatus),
+              "NativeAdrenoScanoutCancelStatus must match kIOReturnAborted");
+extern "C" {volatile uint32_t native_adreno_scanout_cancel_returns;}
+static IOReturn scanoutWaitExpired(const native_adreno_scanout::ScanoutWaitState &wait)
+{
+    __atomic_fetch_add(native_adreno_scanout_waits+2,1u,__ATOMIC_RELAXED);
+    if(!wait.displayCancelled())return kIOReturnTimeout;
+    __atomic_fetch_add(&native_adreno_scanout_cancel_returns,1u,__ATOMIC_RELAXED);
+    return kIOReturnAborted;
+}
+static NativeAdrenoDisplayWakeInfo sampleDisplayWakeInfo()
+{
+    NativeAdrenoDisplayWakeInfo info{};
+    const bool ok=native_adreno_display_wake_info(&info);
+    if(!ok && info.state==NATIVE_ADRENO_DISP_WAKE_CONTENDED) return info;
+    if(!ok) {
+        info.done_abs=0u;
+        info.gen=0u;
+        info.state=NATIVE_ADRENO_DISP_WAKE_NONE;
+    }
+    return info;
+}
+/* g.wake_lock is allocated once at publish and never destroyed for the driver's lifetime. */
+static IOReturn dispatchWithScanoutWait(native_adreno_scanout::ScanoutWaitState &waitState,
+    const bool &live,NativeAdrenoUserClient *const &client,uint32_t method,
     const void *input,size_t inputSize,void *output,size_t outputSize,uint64_t *lockWait)
 {
-    uint64_t deadline=0;
     for(;;) {
         if(!live || !client)return kIOReturnNotReady;
         const IOReturn rc=client->dispatch(method,input,inputSize,output,outputSize,&g.clock);
         if(rc!=kIOReturnBusy ||
-           (method!=NativeAdrenoMethodSubmitManifest && method!=NativeAdrenoMethodSubmitManifestFlex))
+           (method!=NativeAdrenoMethodSubmitManifest && method!=NativeAdrenoMethodSubmitManifestFlex)) {
+            if(waitState.initialized)
+                __atomic_fetch_add(native_adreno_scanout_waits+1,1u,__ATOMIC_RELAXED);
             return rc;
+        }
         const uint64_t key=client->blockedScanoutSurface();
         if(!key || !g.wake_lock)return rc;
         volatile uint32_t *stats=native_adreno_scanout_waits;
-        __atomic_fetch_add(stats,1u,__ATOMIC_RELAXED);
-        if(!deadline)clock_interval_to_deadline(250,NSEC_PER_MSEC,&deadline);
-        const uint64_t start=mach_absolute_time();
+        const uint64_t now=mach_absolute_time();
+        NativeAdrenoDisplayWakeInfo wakeInfo=sampleDisplayWakeInfo();
+        if(!waitState.initialized) {
+            uint64_t baseAbs=0,graceAbs=0,maxAbs=0;
+            nanoseconds_to_absolutetime(250ull*NSEC_PER_MSEC,&baseAbs);
+            nanoseconds_to_absolutetime(250ull*NSEC_PER_MSEC,&graceAbs);
+            nanoseconds_to_absolutetime(1500ull*NSEC_PER_MSEC,&maxAbs);
+            waitState.init(now,wakeInfo,baseAbs,graceAbs,maxAbs,baseAbs);
+            __atomic_fetch_add(stats,1u,__ATOMIC_RELAXED);
+        }
+        bool sawWake=false;
+        const uint64_t deadline=waitState.nextDeadlineAbs(now,wakeInfo,&sawWake);
+        if(!deadline) {
+            return scanoutWaitExpired(waitState);
+        }
+        /* Reacquire g.lock after every single bounded slice (<=250 ms) so live/client invalidation is checked. */
         unlockTimed(lockWait);
         __atomic_fetch_add(stats+4,1u,__ATOMIC_SEQ_CST);
         IOLockLock(g.wake_lock);
         while(native_adreno_scanout_busy(key)) {
-            if(IOLockSleepDeadline(g.wake_lock,const_cast<uint32_t *>(stats+4),deadline,THREAD_UNINT)==THREAD_TIMED_OUT)break;
+            if(mach_absolute_time()>=deadline)break;
+            if(IOLockSleepDeadline(g.wake_lock,const_cast<uint32_t *>(stats+4),deadline,THREAD_UNINT)!=THREAD_AWAKENED)
+                break;
         }
         const bool busy=native_adreno_scanout_busy(key);
         IOLockUnlock(g.wake_lock);
         __atomic_fetch_sub(stats+4,1u,__ATOMIC_SEQ_CST);
         lockTimed(lockWait);
-        const uint32_t elapsed=microseconds(start,mach_absolute_time());
+        const uint64_t after=mach_absolute_time();
+        const uint32_t elapsed=microseconds(waitState.startAbs,after);
         uint32_t prev=__atomic_load_n(stats+3,__ATOMIC_RELAXED);
         while(elapsed>prev && !__atomic_compare_exchange_n(stats+3,&prev,elapsed,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
-        __atomic_fetch_add(stats+(busy?2:1),1u,__ATOMIC_RELAXED);
-        if(busy)return kIOReturnTimeout;
+        if(!live || !client)return kIOReturnNotReady;
+        if(!busy)continue;
+        wakeInfo=sampleDisplayWakeInfo();
+        if(!waitState.nextDeadlineAbs(after,wakeInfo,&sawWake)) {
+            /* Re-sample busy and client liveness after g.lock reacquisition so a concurrent release retries. */
+            if(!live || !client)return kIOReturnNotReady;
+            if(!native_adreno_scanout_busy(key))continue;
+            return scanoutWaitExpired(waitState);
+        }
     }
 }
 static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,uint64_t *lockWait,NativeAdrenoPreparedAlloc *preflight)
@@ -1547,7 +1596,19 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         const bool gated=is_submit && connection->live_ && !connection->kernel_ && !connection->core_->isRenderServer() &&
             (g.render_servers || g.head) && g.submit->ringMetrics().limit;
         const IOReturn admission=gated?awaitAdmission(entry,connection->live_,lockWait):kIOReturnSuccess;
-        status=admission?admission:dispatchWithScanoutWait(connection->live_,connection->core_,method,input,input_size,output,output_size,lockWait);
+        const bool retry_retire_busy=freeing || is_submit || method==NativeAdrenoMethodCloseQueue;
+        status=admission?admission:native_adreno_scanout::dispatchWithRetireRetry(
+            [&](native_adreno_scanout::ScanoutWaitState &waitState) {
+                return dispatchWithScanoutWait(waitState,connection->live_,connection->core_,method,
+                    input,input_size,output,output_size,lockWait);
+            },
+            [&](IOReturn rc) {
+                if(!retry_retire_busy || rc!=kIOReturnBusy || !g.retire_in_flight || !connection->live_)return false;
+                if(freeing)connection->core_->collectFreedPages(nullptr);
+                waitRetireIdleLocked();
+                if(freeing && connection->live_)connection->core_->collectFreedPages(&freed);
+                return true;
+            });
         if(method==NativeAdrenoMethodWaitFence && status==kIOReturnBusy && g.retire_in_flight && connection->live_) {
             NativeAdrenoAbiWaitFence wf{};
             if(input && input_size==sizeof(wf))memcpy(&wf,input,sizeof(wf));
@@ -1562,16 +1623,6 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                 else if(g.retire_in_flight && g.submit && g.submit->hasRetiringFenceAtOrBefore(uint32_t(wf.fence)))status=kIOReturnTimeout;
                 else status=connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock);
                 if(status==kIOReturnBusy)status=kIOReturnTimeout;
-            }
-        } else {
-            const bool retry_retire_busy=!admission && (freeing || is_submit || method==NativeAdrenoMethodCloseQueue);
-            for(unsigned tries=0;tries<64 && retry_retire_busy && status==kIOReturnBusy && g.retire_in_flight && connection->live_;++tries) {
-                if(freeing)connection->core_->collectFreedPages(nullptr);
-                waitRetireIdleLocked();
-                if(connection->live_) {
-                    if(freeing)connection->core_->collectFreedPages(&freed);
-                    status=connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock);
-                } else status=kIOReturnNotReady;
             }
         }
         if(gated)leaveAdmission(entry);

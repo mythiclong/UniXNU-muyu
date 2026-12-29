@@ -59,8 +59,37 @@ enum {
     NativeAdrenoParamsStatusPage = 32,         /* M4.9 R2-1: RO shared fence/status page via IOConnectMapMemory64(NativeAdrenoStatusPageType) */
     NativeAdrenoParamsSubmitManifestFlex = 64, /* Method 21: variable-packed SubmitManifestFlex (up to 32 IBs + 160 24B HasCpuTags accesses, <= 4080 B) */
     NativeAdrenoParamsImportRwCoherent = 128,  /* Client VM_WIMG_DEFAULT RW imports may request WB-IS coherent map (non-compositor) */
-    NativeAdrenoParamsImportUncachedProbe = 256 /* BoMap reserved=NativeAdrenoMapFlagRequireUncached succeeds iff imported pages are verified ownerUncached (WC/NC) */
+    NativeAdrenoParamsImportUncachedProbe = 256, /* BoMap reserved=NativeAdrenoMapFlagRequireUncached succeeds iff imported pages are verified ownerUncached (WC/NC) */
+    NativeAdrenoParamsScanoutCancelReturn = 512, /* Methods 19/21 return kIOReturnAborted (0xe00002eb) ONLY on pre-submission scanout/sleep-cancel rejection (zero new GPU fence issued) */
+    /* Bits 10..11 (1024 | 2048) are reserved by NativeMetal DPU_UBWC_MODE (shift 10, mask 3). */
+    NativeAdrenoParamsUbwcCompanionState = 4096  /* SetMetadata accepts 36B "UBWP" / 12B "UBWR" / 12B "UBWI" / 28B "UBWQ" explicit UBWC companion state protocol */
 };
+/* Pre-submission scanout/sleep-cancel return code from methods 19/21 (SubmitManifest /
+ * SubmitManifestFlex) when NativeAdrenoParamsScanoutCancelReturn is advertised. Matches
+ * kIOReturnAborted (0xe00002eb / -536870165); guarantees zero new GPU fence was issued. */
+#if defined(__cplusplus)
+static constexpr int32_t NativeAdrenoScanoutCancelStatus = static_cast<int32_t>(0xe00002ebu);
+#else
+#define NativeAdrenoScanoutCancelStatus ((int32_t)0xe00002eb)
+#endif
+/* Method 9 payload in NativeAdrenoAbiMetadata.text, little endian, no alignment padding. */
+struct __attribute__((packed)) NativeAdrenoAbiUbwcQuery {
+    char tag[4]; /* UBWQ, or UBWP when followed by generation */
+    uint64_t companion;
+    uint32_t pixel_offset, pixel_pitch, flag_pitch, total_bytes;
+};
+struct __attribute__((packed)) NativeAdrenoAbiUbwcPending {
+    struct NativeAdrenoAbiUbwcQuery layout;
+    uint64_t generation;
+};
+struct __attribute__((packed)) NativeAdrenoAbiUbwcGeneration {
+    char tag[4]; /* UBWR or UBWI */
+    uint64_t generation;
+};
+#if defined(__cplusplus)
+static_assert(sizeof(NativeAdrenoAbiUbwcQuery)==28 && sizeof(NativeAdrenoAbiUbwcPending)==36 &&
+              sizeof(NativeAdrenoAbiUbwcGeneration)==12, "UBWC companion wire ABI");
+#endif
 enum {
     NativeAdrenoMapFlagRequireUncached = 1     /* BoMap reserved flag: require imported RW non-coherent (wb=0, sh=2) BO to have ownerUncached()==true, else kIOReturnUnsupported */
 };

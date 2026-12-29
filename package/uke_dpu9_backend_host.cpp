@@ -58,9 +58,14 @@ int main() {
     assert(ops->start(ops->context, 3200u, 2136u, 120u));
     assert(gDpu9.topo.mixers == 2u && gDpu9.topo.sliceWidth() == 1600u);
     assert(gDpu9.ubwc.highestBankBit == 15u);
-    assert(native_dpu_ubwc_ready() && native_adreno_dpu_ubwc_ready());
-    // Mainline msm_mdss_6x_setup_ubwc(): swizzle=6 | bank_spread=1<<3 | (hbb-13)=2<<4 | macrotile=1<<12
-    assert(mock.mdss[kMdssUbwcStaticReg] == (6u | (1u << 3) | (2u << 4) | (1u << 12)));
+    assert(!native_dpu_ubwc_ready() && !native_adreno_dpu_ubwc_ready());
+    assert(mock.mdss[kMdssUbwcStaticReg] == 0);
+    ops->stop(ops->context);
+    mock.hbb = 16u;
+    assert(ops->start(ops->context, 3200u, 2136u, 120u));
+    assert(native_dpu_ubwc_ready() && !native_adreno_dpu_ubwc_ready());
+    // Mainline msm_mdss_6x_setup_ubwc(): swizzle=6 | bank_spread=1<<3 | (hbb-13)=3<<4 | macrotile=1<<12
+    assert(mock.mdss[kMdssUbwcStaticReg] == (6u | (1u << 3) | (3u << 4) | (1u << 12)));
     assert(mock.mdss[kMdssUbwcCtrl2Reg] == 2u);
     assert(mock.mdss[kMdssUbwcPredModeReg] == 1u);
 
@@ -163,7 +168,24 @@ int main() {
     ubwcLayer.geom = {0, 0, 3200, 2136, 0, 0, 3200, 2136};
     ubwcLayer.ubwc = {true, 139264u, 12800u, 256u, 27582464u};
     ubwcLayer.surface = {0x920000000ull, 0x920800000ull, 0x921000000ull, 0x30000000u, 6734u, 4u};
+    assert(!ops->canScanout(ops->context, &ubwcLayer, 1u));
+    native_dpu9_ubwc_mode = 2;
     assert(ops->canScanout(ops->context, &ubwcLayer, 1u));
+    assert(!ops->present(ops->context, &ubwcLayer, 1u, false, &hint));
+    const uint64_t anchor = 0x911000000ull;
+    IOMemoryDescriptor scan{};
+    scan.physical_base = ubwcLayer.surface.first;
+    scan.bytes = ubwcLayer.ubwc.totalBytes;
+    assert(native_adreno_note_ubwc_companion_pending_owned(1,anchor,&scan,27582464,139264,12800,256,1));
+    assert(!ops->present(ops->context, &ubwcLayer, 1u, false, &hint));
+    assert(native_adreno_commit_ubwc_companion_owned(1,anchor,&scan,1));
+    native_dpu::UbwcBinding selected{};
+    IOMemoryDescriptor *pinned = nullptr;
+    assert(native_dpu_acquire_ubwc_binding(anchor,&pinned,&selected) && pinned==&scan);
+    ubwcLayer.surface.mappingSerial = selected.serial;
+    auto wrong = ubwcLayer;
+    wrong.ubwc.pixelOffset += 4096;
+    assert(!ops->present(ops->context, &wrong, 1u, true, &hint));
     assert(ops->present(ops->context, &ubwcLayer, 1u, false, &hint));
     const uint32_t v0 = sm8550_dpu9::vigBase(0u);
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc0Addr] == 0x30000000u + 139264u);
@@ -175,7 +197,7 @@ int main() {
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcFormat] == 0x800237ffu);
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcUnpackPat] == 0x03010002u);
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppUbwcStaticCtrl] == (1u << 30));
-    assert(mock.mdp[v0 + sm8550_dpu9::kSsppFetchConfig] == (0x87u | (2u << 18)));
+    assert(mock.mdp[v0 + sm8550_dpu9::kSsppFetchConfig] == (0x87u | (3u << 18)));
     assert((mock.mdp[v0 + sm8550_dpu9::kSsppSrcOpMode] & (kMdpOpBwcEn | kMdpOpPeOverride)) == (kMdpOpBwcEn | kMdpOpPeOverride));
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcSize] == ((2136u << 16) | 1600u));
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcImgSize] == ((2136u << 16) | 3200u));
@@ -189,6 +211,11 @@ int main() {
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc2Addr] == 0x32000000u);
     assert(native_dpu9_ubwc_diag[5] == 2u);
 
+    assert(native_adreno_invalidate_ubwc_companion_owned(1,anchor,&scan,1));
+    assert(!ops->present(ops->context, &ubwcLayer, 1u, true, &hint));
+    assert(ops->scanoutBusy(ops->context, scan.physical_base) && scan.retains==2);
+    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    assert(ops->pollLatched(ops->context, &confirm));
     // Switching back to linear clears UBWC pipe state.
     assert(ops->present(ops->context, &layers[0], 1u, false, &hint));
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppUbwcStaticCtrl] == 0u);
@@ -196,31 +223,70 @@ int main() {
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcYstride1] == 0u);
     assert((mock.mdp[v0 + sm8550_dpu9::kSsppSrcOpMode] & kMdpOpBwcEn) == 0u);
 
+    assert(ops->scanoutBusy(ops->context, scan.physical_base));
+    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    assert(ops->pollLatched(ops->context, &confirm));
+    assert(!ops->scanoutBusy(ops->context, scan.physical_base));
+    pinned->complete(); pinned->release();
+    assert(scan.retains==1);
+
+    // Full layout rebuild must preserve both DMA stages. Fast flips submit
+    // desktop and cursor with a single flush and wait for the last DMA bit.
+    assert(ops->capabilities & native_dpu::kCapCursorFlush);
+    const auto ctl = sm8550_dpu9::ctlBase(0);
+    auto &flush = mock.mdp[ctl + sm8550_dpu9::kCtlFlush];
+    layers[0].cursorMask = 3;
+    layers[0].cursorFlush = (3u << 11) | (1u << 17);
+    assert(ops->present(ops->context, layers, 1, false, &hint));
+    assert(mock.mdp[ctl] == (5u | (6u << 18)) && mock.mdp[ctl + 4] == (40u | (6u << 21)));
+    assert(mock.mdp[ctl + sm8550_dpu9::kCtlFetchPipeActive] == 0x30003);
+    assert((flush & layers[0].cursorFlush) == layers[0].cursorFlush);
+    flush = 0; assert(ops->pollLatched(ops->context, &confirm));
+    layers[0].cursorFlush = 1u << 12;
+    assert(ops->present(ops->context, layers, 1, true, &hint));
+    assert(flush == (3u | (1u << 12)));
+    flush &= ~3u; assert(!ops->pollLatched(ops->context, &confirm));
+    flush = 0; assert(ops->pollLatched(ops->context, &confirm));
+    layers[0].cursorMask = 0;
+    layers[0].cursorFlush = (3u << 6) | (1u << 17);
+    assert(ops->present(ops->context, layers, 1, false, &hint));
+    assert(mock.mdp[ctl + sm8550_dpu9::kCtlFetchPipeActive] == 0x30000);
+    assert((flush & layers[0].cursorFlush) == layers[0].cursorFlush);
+    flush = 0; assert(ops->pollLatched(ops->context, &confirm));
+
     // Registry + DPUQ slot hooks.
     native_dpu_set_scanout_slot(0u, 0x930000000ull);
     assert(native_adreno_is_dpu_scanout_surface(0x930000000ull));
     assert(!native_adreno_is_dpu_scanout_surface(0x940000000ull));
     assert(native_adreno_note_ubwc_surface(0x930000000ull, 27582464u, 139264u, 12800u, 256u));
-    void *compOut = nullptr;
-    uint32_t uTotal = 0, uOff = 0, uPitch = 0, uFlag = 0;
-    assert(native_dpu_retain_ubwc_companion(0x930000000ull, &compOut, &uTotal, &uOff, &uPitch, &uFlag));
-    assert(compOut == nullptr && uTotal == 27582464u && uOff == 139264u && uPitch == 12800u && uFlag == 256u);
-    assert(native_dpu_ubwc_companion_matches(0x930000000ull, nullptr, true));
+    IOMemoryDescriptor *compOut = nullptr;
+    native_dpu::UbwcBinding binding{};
+    assert(native_dpu_acquire_ubwc_binding(0x930000000ull, &compOut, &binding));
+    assert(!compOut && binding.layout.totalBytes == 27582464u && binding.layout.pixelOffset == 139264u &&
+           binding.layout.pixelPitch == 12800u && binding.layout.flagPitch == 256u);
+    assert(native_dpu_ubwc_binding_matches(0x930000000ull, nullptr, binding.serial));
     native_adreno_clear_ubwc_surface(0x930000000ull);
-    assert(native_dpu_ubwc_companion_matches(0x930000000ull, nullptr, false));
+    assert(native_dpu_ubwc_binding_matches(0x930000000ull, nullptr, 0));
 
-    int dummyComp = 0;
+    IOMemoryDescriptor dummyComp{};
+    dummyComp.physical_base = 0x932000000ull;
+    dummyComp.bytes = 27582464u;
     assert(native_adreno_note_ubwc_companion(0x931000000ull, &dummyComp, 27582464u, 139264u, 12800u, 256u));
-    assert(native_dpu_retain_ubwc_companion(0x931000000ull, &compOut, &uTotal, &uOff, &uPitch, &uFlag));
-    assert(compOut == &dummyComp);
-    assert(native_dpu_ubwc_companion_matches(0x931000000ull, &dummyComp, true));
-    assert(!native_dpu_ubwc_companion_matches(0x931000000ull, nullptr, true));
+    assert(native_dpu_acquire_ubwc_binding(0x931000000ull, &compOut, &binding));
+    assert(compOut == &dummyComp && dummyComp.retains == 3);
+    assert(native_dpu_ubwc_binding_matches(0x931000000ull, &dummyComp, binding.serial));
+    assert(!native_dpu_ubwc_binding_matches(0x931000000ull, nullptr, binding.serial));
     native_adreno_clear_ubwc_by_companion(&dummyComp);
-    assert(native_dpu_ubwc_companion_matches(0x931000000ull, &dummyComp, false));
+    assert(native_dpu_ubwc_binding_matches(0x931000000ull, nullptr, 0));
+    assert(dummyComp.retains == 2);
+    compOut->complete(); compOut->release();
+    assert(dummyComp.retains == 1);
     native_dpu_set_scanout_slot(0u, 0u);
     assert(!native_adreno_is_dpu_scanout_surface(0x930000000ull));
 
     assert(ops->blank(ops->context, true));
+    assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
+    flush = 0; assert(ops->pollLatched(ops->context, &confirm));
     assert(!ops->scanoutBusy(ops->context, layers[0].surface.first));
     ops->stop(ops->context);
     assert(!gDpu9.started && !native_dpu_ubwc_ready());

@@ -13,9 +13,11 @@
 
 extern volatile int32_t native_dpu9_ubwc_mode;
 extern volatile int32_t native_dpu9_stats[8];
-extern volatile uint32_t native_dpu9_ubwc_diag[10];
+extern volatile uint32_t native_dpu9_ubwc_diag[16];
+extern volatile uint32_t native_adreno_scanout_cancel_returns __attribute__((weak_import));
 extern volatile uint32_t native_adreno_ubwc_requests[4] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_direct[14];
+extern uint64_t native_legacy_cursor[4];
 extern volatile uint64_t native_legacy_e1_stats[16];
 extern volatile uint64_t native_legacy_fence_hist[8];
 extern int native_adreno_ring_report(char *,size_t) __attribute__((weak_import));
@@ -74,11 +76,12 @@ SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_scanout,
 
 static int uke_dpu9_ubwc_diag_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-    char buf[384];
+    char buf[640];
     const volatile uint32_t *requests = native_adreno_ubwc_requests;
     const int n = snprintf(buf, sizeof(buf),
         "reg=%d ready=%u mode=%d dec=0x%08x mdss144=0x%08x ctrl2=0x%08x pred=0x%08x hbb=%u flips=%u errs=%u errmask=0x%x entries=%u"
-        " dpuq=%u ubw4_req=%u companion_req=%u stored=%u",
+        " dpuq=%u ubw4_req=%u companion_req=%u stored=%u"
+        " pending=%u companion_ready=%u commits=%u invalidates=%u queries=%u cancel_returns=%u mismatches=%u",
         (int)native_dpu9_stats[0],
         native_dpu_ubwc_ready() ? 1u : 0u,
         (int)__atomic_load_n(&native_dpu9_ubwc_mode, __ATOMIC_ACQUIRE),
@@ -91,7 +94,11 @@ static int uke_dpu9_ubwc_diag_sysctl SYSCTL_HANDLER_ARGS {
         native_dpu9_ubwc_diag[6],
         native_dpu9_ubwc_diag[7],
         native_dpu9_ubwc_diag[8], requests ? requests[0] : 0, requests ? requests[1] : 0,
-        requests ? requests[2] : 0, requests ? requests[3] : 0);
+        requests ? requests[2] : 0, requests ? requests[3] : 0,
+        native_dpu9_ubwc_diag[10], native_dpu9_ubwc_diag[11], native_dpu9_ubwc_diag[12],
+        native_dpu9_ubwc_diag[13], native_dpu9_ubwc_diag[14],
+        &native_adreno_scanout_cancel_returns ? native_adreno_scanout_cancel_returns : 0,
+        native_dpu9_ubwc_diag[15]);
     if (n <= 0) return ENOTSUP;
     const size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
     return SYSCTL_OUT(req, buf, len + 1);
@@ -104,11 +111,12 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_dpu9_ubwc_diag,
 
 static int uke_display_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-    char buf[1280];
+    char buf[1536];
     const int prefix = snprintf(buf, sizeof(buf),
         "presents=%u latches=%u ubwc=%u map_fail=%u fallback=%u latch_50ms=%u fence_wait=%u fence_8ms=%u "
         "fence_irq=%llu watch_wake=%llu watch_timeout=%llu fence_us=%u fence_max_us=%u latch_us=%u latch_max_us=%u "
-        "timeout_pending=%llu timeout_ready=%llu surface_fallback=%llu | ",
+        "timeout_pending=%llu timeout_ready=%llu surface_fallback=%llu "
+        "cursor_updates=%llu cursor_only_flips=%llu cursor_fallbacks=%llu cursor_errors=%llu | ",
         (uint32_t)native_dpu9_stats[1], (uint32_t)native_dpu9_stats[4], native_dpu9_ubwc_diag[5],
         native_legacy_direct[2], native_legacy_direct[7], native_legacy_direct[3],
         native_legacy_direct[9], native_legacy_direct[13],
@@ -116,7 +124,11 @@ static int uke_display_sysctl SYSCTL_HANDLER_ARGS {
         (unsigned long long)native_legacy_e1_stats[12], (unsigned long long)native_legacy_e1_stats[13],
         native_legacy_direct[10], native_legacy_direct[11], native_legacy_direct[5], native_legacy_direct[4],
         (unsigned long long)native_legacy_e1_stats[14], (unsigned long long)native_legacy_e1_stats[15],
-        (unsigned long long)native_legacy_e1_stats[5]);
+        (unsigned long long)native_legacy_e1_stats[5],
+        (unsigned long long)__atomic_load_n(&native_legacy_cursor[0], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&native_legacy_cursor[1], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&native_legacy_cursor[2], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&native_legacy_cursor[3], __ATOMIC_RELAXED));
     if (prefix < 0 || (size_t)prefix >= sizeof(buf)) return EOVERFLOW;
     const unsigned room = (unsigned)sizeof(buf) - (unsigned)prefix;
     const unsigned used = native_legacy_prepare_report(buf + prefix, room);

@@ -38,6 +38,7 @@ enum CapBits : uint64_t {
     kCapSmmuLeafAudit  = 1ULL << 9,
     kCapDynamicRefresh = 1ULL << 10,
     kCapVfpDcs         = 1ULL << 11,
+    kCapCursorFlush    = 1ULL << 12,
 };
 
 // Fence query status codes returned by querySurfaceFences.
@@ -71,6 +72,13 @@ struct UbwcInfo {
     uint32_t pixelPitch;
     uint32_t flagPitch;
     uint32_t totalBytes;
+};
+
+// Unique registration serial includes owner/generation changes even when the
+// same descriptor and layout are reused. Keep it out of the LayerDesc ABI.
+struct UbwcBinding {
+    uint64_t serial = 0;
+    UbwcInfo layout{};
 };
 
 struct VideoPlane {
@@ -143,6 +151,9 @@ struct SurfaceKey {
 struct LayerDesc {
     bool active = false;
     bool mrEligible = false;   // SmartDMA multi-rect eligible (linear, unscaled, RGB)
+    // Optional independent DMA cursor on a single desktop layer. These occupy
+    // existing padding and are deliberately excluded from FetchLayout.
+    uint8_t cursorMask = 0;
     uint32_t format = 0;
     uint8_t transfer = 0;
     uint32_t stride = 0;
@@ -150,8 +161,10 @@ struct LayerDesc {
     Geometry geom = {};
     UbwcInfo ubwc = {};
     VideoInfo video = {};
+    uint32_t cursorFlush = 0;
     SurfaceKey surface = {};
 };
+static_assert(sizeof(LayerDesc)==144 && offsetof(LayerDesc,surface)==104, "arm64 LayerDesc ABI");
 
 // Same-layout fast-flip signature: when matches() returns true, pipe routing, QSEED4 scaler,
 // CSC, and blend stages can be reused and only source addresses / CTL flush updated.
@@ -191,7 +204,8 @@ struct FetchLayout {
                 return false;
             const auto &u = ubwc[i], &v = o.ubwc[i];
             if (u.active != v.active ||
-                (u.active && (u.pixelPitch != v.pixelPitch || u.flagPitch != v.flagPitch)))
+                (u.active && (u.pixelOffset != v.pixelOffset || u.pixelPitch != v.pixelPitch ||
+                              u.flagPitch != v.flagPitch || u.totalBytes != v.totalBytes)))
                 return false;
             const auto &a = video[i], &b = o.video[i];
             if (a.enabled() != b.enabled() ||

@@ -112,7 +112,8 @@ struct IOMobileFramebufferLegacy {
 struct Display : IOMobileFramebufferLegacy {
     int8_t autoDfpsEnabledCached = -1;
     unsigned activeRefreshHz() { return 120; }
-    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; uint64_t used, physical, midPhysical, lastPhysical; };
+    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; uint64_t used, physical, midPhysical, lastPhysical, bindingSerial; uint32_t pages; };
+    uint64_t fenceBindingSerial = 0;
     struct E1Snapshot { bool valid; uint32_t globalTarget, surfTarget[2]; uint64_t startUs, surfReadyUs, globalReadyUs; uint16_t flags; uint32_t fenceWaitUs; };
     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
     const OriginalLegacySwapRequest *fenceFor = nullptr, *gpuRequest = nullptr, *latchRequest = nullptr, *validated[8] = {};
@@ -122,6 +123,8 @@ struct Display : IOMobileFramebufferLegacy {
     int pendingSlot = -1;
     bool fenceCaptured = false, fenceSlow = false, traceGpuComplete = false, gpuRetired = false, transferred = false;
     bool gopSurfaceFence = false, gopFenceIrq = false, e1HaveSurf = false, fenceWatchArmed = false;
+    bool cursorSuspended = false;
+    void resetCursor() {}
     bool phase1 = false, latchCoarseWake = false, timedKickDeferred = false, hasBackendLayout = false;
     bool directOn = true, directBoot = true, backendActive = true;
     const NativeDpuBackendOps *bootLatchBackend = nullptr;
