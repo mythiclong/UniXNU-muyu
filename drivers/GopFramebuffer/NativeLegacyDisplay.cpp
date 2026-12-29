@@ -595,6 +595,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint64_t *directPages=nullptr;
     IOTimerEventSource *latchTimer=nullptr;
     const OriginalLegacySwapRequest *latchRequest=nullptr;
+    const NativeDpuBackendOps *bootLatchBackend=nullptr;
+    uint64_t bootLatchStart=0;
     uint64_t latchStart=0,directClock=0,lastConfirmedLatchUs=0,obsValidatedUs=0;
     uint64_t pendingFlipSubmitUs=0,pendingContentHash=0,prevConfirmedHash=0;
     uint32_t pendingObs5FrameId=0,pendingFenceWaitUs=0,lastFenceWaitUs=0,obsContentGen=0;
@@ -1352,6 +1354,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         takeSeq=0;
         clearStaged();
         pendingE1={};
+        bootLatchBackend=nullptr;
         latchCoarseWake=false;
         native_legacy_e1_stats[0]=gopSurfaceFence?1ull:0ull;
         directOn=true;
@@ -1421,7 +1424,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         args.source->release();
         args.bootMap->release();
     }
-    void flip(uint32_t iova,uint32_t stride,const DirectSlot *slot=nullptr,uint32_t extraFlush=0) {
+    // Only a successful backend present can be confirmed with pollLatched.
+    const NativeDpuBackendOps *flip(uint32_t iova,uint32_t stride,const DirectSlot *slot=nullptr,
+                                    uint32_t extraFlush=0,bool stopping=false) {
+        if(bootLatchBackend) {
+            bootLatchBackend=nullptr;
+            if(latchTimer && !latchRequest)latchTimer->cancelTimeout();
+        }
         const native_dpu::UbwcInfo ubwc=(slot && slot->ubwc.active)?slot->ubwc:native_dpu::UbwcInfo{};
         const uint32_t effStride=ubwc.active?ubwc.pixelPitch:stride;
         shownStride=effStride;
@@ -1444,8 +1453,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                        ops->present(ops->context,&layer,1u,fastFlip,nullptr)) {
                         lastBackendLayout=fl;
                         hasBackendLayout=true;
-                        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
-                        return;
+                        if(!stopping && gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
+                        return ops->pollLatched?ops:nullptr;
                     }
                     hasBackendLayout=false;
                 }
@@ -1453,14 +1462,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         if(ubwc.active) {
             // Never scan out compressed UBWC pixels on the linear fallback register path.
-            return;
+            return nullptr;
         }
         for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=effStride&0xffff;}
         __asm__ volatile("dsb sy" ::: "memory");
         pendingFlushMask=0x3u|extraFlush;
         mdp[kCtlFlush/4]=pendingFlushMask;
         __asm__ volatile("dsb sy" ::: "memory");
-        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
+        if(!stopping && gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
+        return nullptr;
     }
     static bool validUbwcCoverage(const native_dpu::UbwcInfo &u,uint32_t w,uint32_t h) {
         return u.active && u.totalBytes<=(64u<<20) && u.pixelOffset>=4096u && u.pixelOffset<u.totalBytes &&
@@ -1893,8 +1903,25 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
     }
     static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
+    // Blank and copy swaps return to the boot framebuffer without a direct
+    // swap request. Confirm this flip without retiring a swap or updating PLL
+    // samples. As on the normal path, never infer a release from a timeout.
+    void pollBootLatch() {
+        const auto *ops=bootLatchBackend;
+        bootLatchBackend=nullptr;
+        if(!ops || !directOn || !directBoot || !backendActive || !latchTimer ||
+           ops!=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE) || !ops->pollLatched)return;
+        uint64_t confirm=0;
+        if(ops->pollLatched(ops->context,&confirm))return;
+        uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-bootLatchStart,&ns);
+        if(ns<50000000ull) {
+            bootLatchBackend=ops;
+            latchTimer->setTimeoutUS(500);
+        }
+    }
     void latchTick() {
-        if(!latchRequest)return;
+        if(!latchRequest){pollBootLatch();return;}
+        bootLatchBackend=nullptr;
         const uint64_t latchNow=mach_absolute_time();
         uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
         const uint32_t flush=mdp[kCtlFlush/4];
@@ -2069,14 +2096,21 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         kickSwapQueue();
     }
     // Back to the boot loader's memory (the blank frame and the copy are drawn there).
-    void directToBoot() {
+    void directToBoot(bool stopping=false) {
         latchCoarseWake=false;
+        if(stopping)bootLatchBackend=nullptr;
         if(!directOn || directBoot)return;
-        if(latchTimer)latchTimer->cancelTimeout();
+        if(latchTimer && !latchRequest)latchTimer->cancelTimeout();
         vsyncPllAnchor=0;
         if(phase1)lastConfirmedLatchUs=0;
         const uint32_t hideFlush=(hwCursorOn && (cursorActive[0]||cursorActive[1]))?programCursorDpu(false,0,0,nullptr,nullptr,0,0):0;
-        flip(bootIova?bootIova:kBootIova,bootStride?bootStride:kBootStride,nullptr,hideFlush);directBoot=true;shownSlot=-1;
+        const auto *ops=flip(bootIova?bootIova:kBootIova,bootStride?bootStride:kBootStride,nullptr,hideFlush,stopping);
+        directBoot=true;shownSlot=-1;
+        if(ops && !stopping && !latchRequest && latchTimer) {
+            bootLatchBackend=ops;
+            bootLatchStart=mach_absolute_time();
+            latchTimer->setTimeoutUS(500);
+        }
         native_legacy_direct[8]=native_legacy_direct[8]+1;
     }
     bool vsyncWanted() const {
@@ -2175,6 +2209,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             __atomic_store_n(&autoDfpsTimerArmed,false,__ATOMIC_RELEASE);
         }
         if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);
+        bootLatchBackend=nullptr;
         if(latchTimer)latchTimer->cancelTimeout();
         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
         if(!vsyncTimer)return;
@@ -2201,7 +2236,7 @@ public:
         auto revoke=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
             auto *d=static_cast<NativeLegacyDisplay *>(owner);
             d->disarmFenceWatch();
-            d->directToBoot();
+            d->directToBoot(true);
             if(d->latchRequest && d->phase1){Phase1Write update;obsInc(4);}
             d->latchRequest=nullptr;d->pendingSlot=-1;d->pendingE1={};
             d->vsyncPllAnchor=0;d->latchCoarseWake=false;
@@ -2759,6 +2794,7 @@ public:
         native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
         disarmFenceWatch();
         if(fenceTimer)fenceTimer->cancelTimeout();
+        bootLatchBackend=nullptr;
         if(latchTimer)latchTimer->cancelTimeout();
         if(latchRequest && phase1){Phase1Write update;obsInc(4);}
         latchRequest=nullptr;pendingSlot=-1;pendingE1={};

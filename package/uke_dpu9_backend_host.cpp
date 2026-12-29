@@ -31,6 +31,17 @@ void     mBar(void *c) { ++static_cast<MockRegs *>(c)->barriers; }
 
 } // namespace
 
+static unsigned releaseCalls = 0;
+static uint64_t retiredKey = 0, nextKey = 0;
+extern "C" void native_dpu_scanout_released(void) {
+    ++releaseCalls;
+    if (retiredKey) {
+        const auto *ops = sheng_dpu9_backend_ops();
+        assert(!ops->scanoutBusy(ops->context, retiredKey));
+        assert(ops->scanoutBusy(ops->context, nextKey));
+    }
+}
+
 int main() {
     MockRegs mock;
     // Live bootloader MDSS_UBWC_DEC_HW_VERSION = UBWC 4.3 (0x40030001), FDT overrides HBB to 15.
@@ -87,9 +98,35 @@ int main() {
     assert(ops->activeScanoutKeys(ops->context, live, 4u) == 2u);
 
     // 2. Same-layout fast flip updates addresses without full program.
+    const uint64_t prior = layers[0].surface.first;
     layers[0].iova = 0x14000000u;
+    layers[0].surface = {0x930000000ull, 0x930800000ull, 0x931000000ull, 0x14000000u, 6048u, 3u};
     assert(ops->present(ops->context, layers, 2u, true, &hint));
     assert(gDpu9.fastFlips == 1u && gDpu9.fullPrograms == 1u);
+    assert(!ops->pollLatched(ops->context, &confirm));
+    assert(ops->activeScanoutKeys(ops->context, live, 4u) == 2u && live[0].first == prior);
+    assert(ops->scanoutBusy(ops->context, prior));
+    assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
+    assert(releaseCalls == 0u);
+    retiredKey = prior;
+    nextKey = layers[0].surface.first;
+    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    assert(ops->pollLatched(ops->context, &confirm));
+    retiredKey = nextKey = 0u;
+    assert(!ops->scanoutBusy(ops->context, prior));
+    assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
+    assert(ops->scanoutBusy(ops->context, layers[1].surface.first));
+    assert(releaseCalls == 1u);
+    assert(ops->pollLatched(ops->context, &confirm) && releaseCalls == 1u);
+
+    // Both keys remain on screen when their layer indices change.
+    native_dpu::LayerDesc reordered[2] = {layers[1], layers[0]};
+    assert(ops->present(ops->context, reordered, 2u, false, &hint));
+    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    assert(ops->pollLatched(ops->context, &confirm) && releaseCalls == 1u);
+    assert(ops->activeScanoutKeys(ops->context, live, 4u) == 2u);
+    assert(live[0].first == reordered[0].surface.first && live[1].first == reordered[1].surface.first);
+    assert(gDpu9.fullPrograms == 2u);
 
     // 3. Scaled NV12 video layer with CSC10 + QSEED4 v3.2.
     native_dpu::LayerDesc vid{};
@@ -101,7 +138,7 @@ int main() {
     vid.surface = {0x910000000ull, 0x910100000ull, 0x910200000ull, 0x20000000u, 768u, 3u};
     assert(ops->canScanout(ops->context, &vid, 1u));
     assert(ops->present(ops->context, &vid, 1u, false, &hint));
-    assert(gDpu9.fullPrograms == 2u);
+    assert(gDpu9.fullPrograms == 3u);
     assert(mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppCsc10Offset] == 3u);
     assert((mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppQseed4OpMode] & 1u) == 1u);
 

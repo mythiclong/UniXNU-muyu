@@ -13,6 +13,7 @@ methods = []
 for start, end, keep in [('    void disarmFenceWatch()', '    IOTimerEventSource *fenceTimer=', ''),
                          ('    bool gpuWrote(', '    static void fenceFired(', ''),
                          ('    void fenceTick(', '    void flipStagedNow()', ''),
+                         ('    void pollBootLatch()', '    void latchTick()', ''),
                          ('    bool cancelSwapsAfterTimeout()', '\n    }\n#endif', '\n    }')]:
     at = text.index(start)
     methods.append(text[at:text.index(end, at)].replace(' override', '') + keep)
@@ -106,6 +107,9 @@ struct Display {
     bool fenceCaptured = false, fenceSlow = false, traceGpuComplete = false, gpuRetired = false, transferred = false;
     bool gopSurfaceFence = false, gopFenceIrq = false, e1HaveSurf = false, fenceWatchArmed = false;
     bool phase1 = false, latchCoarseWake = false, timedKickDeferred = false, hasBackendLayout = false;
+    bool directOn = true, directBoot = true, backendActive = true;
+    const NativeDpuBackendOps *bootLatchBackend = nullptr;
+    uint64_t bootLatchStart = 0;
     uint32_t e1SurfTarget[2] = {0, 0}, e1SurfEpoch = 0;
     uint64_t e1StartUs = 0, e1SurfReadyUs = 0, e1GlobalReadyUs = 0;
     uint16_t e1Flags = 0;
@@ -196,10 +200,36 @@ int main() {
     assert(native_legacy_e1_stats[12] == 1 && pipeline.passed == 2);
     querySurf = nullptr; noteDisplayWait = nullptr;
 
+    // A return to the boot framebuffer has no swap request. Poll only the
+    // backend that accepted it, and stop on confirmation or timeout.
+    NativeDpuBackendOps backend{};
+    unsigned polls = 0;
+    backend.context = &polls;
+    backend.pollLatched = [](void *ctx, uint64_t *) { return ++*static_cast<unsigned *>(ctx) == 2; };
+    Display boot;
+    boot.bootLatchBackend = gDpuBackendOps = &backend;
+    boot.bootLatchStart = clockNow;
+    boot.pollBootLatch();
+    assert(boot.timer.delay == 500 && boot.bootLatchBackend && polls == 1);
+    boot.timer.cancelTimeout();
+    boot.pollBootLatch();
+    boot.pollBootLatch();
+    assert(!boot.bootLatchBackend && !boot.timer.delay && polls == 2);
+    boot.bootLatchBackend = &backend;
+    clockNow += 50000000;
+    boot.pollBootLatch();
+    assert(!boot.bootLatchBackend && !boot.timer.delay && polls == 3);
+    boot.bootLatchBackend = &backend;
+    gDpuBackendOps = nullptr;
+    boot.pollBootLatch();
+    assert(!boot.bootLatchBackend && !boot.timer.delay && polls == 3);
+
     // Cancellation clears both fence targets and resets pending state.
     query(true, 150, 149); assert(!d.gpuWrote(&b) && d.fenceTarget == 150);
     d.validated[0] = &b; d.gpuRequest = &b; d.transferred = true; d.gpuRetired = true;
+    d.bootLatchBackend = &backend;
     assert(d.cancelSwapsAfterTimeout() && !d.timer.delay && !d.fenceFor && !d.fenceCaptured && !d.fenceTarget1);
+    assert(!d.bootLatchBackend);
     assert(!d.validated[0] && !d.gpuRequest && !d.transferred && !d.gpuRetired && !d.traceGpuComplete);
 
     // Legacy & CPU-only fallback.

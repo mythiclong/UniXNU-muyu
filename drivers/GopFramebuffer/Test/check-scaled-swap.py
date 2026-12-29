@@ -47,6 +47,7 @@ kick_host = (
 
 harness = r'''
 #include "NativeLegacyRequest.h"
+#include "NativeDpuBackend.h"
 #include "NativeGOPWire.h"
 #include "NativeSnapshotPin.h"
 #include <cassert>
@@ -154,8 +155,10 @@ static uint32_t native_legacy_panel_off;
 static uint64_t native_legacy_center_half[2];
 static uint64_t native_legacy_early_retires;
 static bool gPanelBlanked = false;
-static void sheng_display_standby_notify(bool) {}
-static void sheng_display_standby_wait_awake(void) {}
+static void (*notifyStandby)(bool) = [](bool) {};
+static void (*waitAwake)() = [] {};
+#define sheng_display_standby_notify (*notifyStandby)
+#define sheng_display_standby_wait_awake (*waitAwake)
 static void countFormat(unsigned idx) { ++native_legacy_formats[idx]; }
 
 static struct Counters {
@@ -243,8 +246,16 @@ struct Display {
     bool stagedReady = false;
     int fakeFenceTimer = 1;
     int *fenceTimer = &fakeFenceTimer;
-    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; };
+    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; native_dpu::UbwcInfo ubwc{}; };
     DirectSlot directSlots[4] = {};
+    // These cases cover primary-layer swaps only. An unexpected cursor call
+    // must fail the fixture rather than simulate a successful cursor update.
+    bool hwCursorOn = false, rekick = false;
+    static constexpr uint32_t kCtlFlush = 0;
+    uint32_t mdp[1] = {}, pendingFlushMask = 0, cursorStats[8] = {};
+    uint32_t mapCursorSurface(OSObject *, IOMemoryDescriptor *) { std::abort(); }
+    uint32_t programCursorDpu(bool, uint32_t, uint32_t, const uint32_t *, const int32_t *,
+                              uint32_t, uint32_t) { std::abort(); }
     struct E1Snapshot {} pendingE1, stagedE1;
     native_display::SnapshotPin snapshotPin;
     static inline const char scanBlank = 0;
@@ -265,7 +276,7 @@ struct Display {
     void obsPath(unsigned) {}
     uint64_t nowUs() const { return 1; }
     uint64_t traceId(const OriginalLegacySwapRequest *) const { return 1; }
-    static uint32_t halfOfferFormat() { return NGP_RGBA16F_LINEAR; }
+    static auto halfOfferFormat() { return NGP_RGBA16F_LINEAR; }
     const OriginalLegacySwapRequest *pendingSwapRequest() const { return pendingReq; }
     const OriginalLegacySwapRequest *firstUntaken() const { return nextUntaken; }
     bool presentNotDue(const OriginalLegacySwapRequest *) const { return false; }
@@ -279,7 +290,11 @@ struct Display {
         ++gC.gpuWroteCalls;
         return gC.gpuReady;
     }
-    void flip(uint32_t, uint32_t) { ++flipCalls; }
+    const NativeDpuBackendOps *flip(uint32_t iova, uint32_t, const DirectSlot *slot, uint32_t extraFlush) {
+        assert(slot == &directSlots[1] && iova == slot->iova && extraFlush == 0);
+        ++flipCalls;
+        return nullptr;
+    }
     void armLatchTimer(bool) {}
     void advanceStagedFence() {}
     void directToBoot() { ++gC.directToBootCalls; directBoot = true; shownSlot = -1; }

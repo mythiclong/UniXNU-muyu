@@ -226,7 +226,8 @@ struct Dpu9State {
     sm8550_dpu9::UbwcErrorCounters ubwcErrors{};
     sm8550_dpu9::RecoveryDrain recoveryDrain{};
     sm8550_dpu9::ProofCache proofCache{};
-    sm8550_dpu9::ScanoutWaitCoordinator waitCoord{};
+    // The engine can still be reading the last confirmed frame during a flush.
+    sm8550_dpu9::ScanoutWaitCoordinator waitCoord{}, latchedCoord{};
     sm8550_dpu9::DeferredFenceQuery deferredFence{};
 
     bool started = false;
@@ -603,7 +604,10 @@ static void dpu9Stop(void *ctx) {
     st->ubwcReady = false;
     st->ubwcPipeMask = 0u;
     st->pendingFlushMask = 0u;
-    for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) st->waitCoord.setLiveSlot(i, 0u);
+    for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) {
+        st->waitCoord.setLiveSlot(i, 0u);
+        st->latchedCoord.setLiveSlot(i, 0u);
+    }
     st->liveKeyCount = 0u;
     st->stagedKeyCount = 0u;
 #ifndef SHENG_DPU9_HOST_TEST
@@ -695,7 +699,10 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
     if (blankOn) {
         programCtl0Mixers(*st, st->lastPlan, true);
         st->blanked = true;
-        for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) st->waitCoord.setLiveSlot(i, 0u);
+        for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) {
+            st->waitCoord.setLiveSlot(i, 0u);
+            st->latchedCoord.setLiveSlot(i, 0u);
+        }
         st->liveKeyCount = 0u;
         st->stagedKeyCount = 0u;
     } else {
@@ -714,20 +721,31 @@ static bool dpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
     st->pendingFlushMask = 0u;
     for (uint32_t i = 0; i < st->stagedKeyCount; ++i) st->liveKeys[i] = st->stagedKeys[i];
     st->liveKeyCount = st->stagedKeyCount;
+    // Use the same keys as present(), including its fallback to the layer IOVA.
+    // A retained layer can move to a different slot during the flip.
+    bool retired = false;
+    for (unsigned i = 0; i < sm8550_dpu9::ScanoutWaitCoordinator::kMaxSlots; ++i) {
+        const uint64_t oldKey = __atomic_load_n(&st->latchedCoord.liveKeys[i], __ATOMIC_ACQUIRE);
+        if (oldKey && !st->waitCoord.scanoutBusy(oldKey)) retired = true;
+        st->latchedCoord.setLiveSlot(i, __atomic_load_n(&st->waitCoord.liveKeys[i], __ATOMIC_ACQUIRE));
+    }
     ++st->latches;
     if (outConfirmAbs && st->io.nowAbs) *outConfirmAbs = st->io.nowAbs(st->io.cookie);
     syncUbwcDiag();
-    if (st->waitCoord.scanoutReleased()) {
+    // Adreno tracks its own waiters. Let the bridge check the producer event
+    // after publishing the new busy set, even when the backend has no waiters.
+    if (retired) {
 #ifndef SHENG_DPU9_HOST_TEST
-        if (&native_dpu_scanout_released) native_dpu_scanout_released();
+        if (!&native_dpu_scanout_released) return true;
 #endif
+        native_dpu_scanout_released();
     }
     return true;
 }
 
 static bool dpu9ScanoutBusy(void *ctx, uint64_t surfaceKey) {
     auto *st = static_cast<const Dpu9State *>(ctx);
-    return st ? st->waitCoord.scanoutBusy(surfaceKey) : false;
+    return st && (st->waitCoord.scanoutBusy(surfaceKey) || st->latchedCoord.scanoutBusy(surfaceKey));
 }
 
 static void dpu9ScanoutReleased(void *ctx) {
