@@ -701,7 +701,7 @@ loader_inputs = true                  # DarwinBoot fills darwinboot-loader-input
                                       # Enabled after the uke_mark panic fix: the merged DarwinBoot only reserves the window head and
                                       # relies on this table; without it XNU can allocate over the pram/mark/payload windows and freeze
                                       # minutes into a boot (bt128). The old loader reserved the whole window, so bt126 did not need it.
-owned_memory_size = "0x180000000"     # 6 GiB high DRAM window (verified on 12 GB Xiaomi Pad 7 Pro / muyu)
+owned_memory_size = "0x200000000"     # 6 GiB high DRAM window (verified on 12 GB Xiaomi Pad 7 Pro / muyu)
                                       # Ladder if DarwinBoot reports Out of Resources or the VM misbehaves:
                                       # 0xC0000000 (3 GiB) -> 0x80000000 (2 GiB). 12 GB reference used 4.75 GiB.
 # The OS volume of the image this board installs, i.e. the same value as [root] os_volume_uuid and
