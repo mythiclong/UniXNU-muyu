@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include "BluetoothFirmware.h"
+#ifdef KERNEL
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -7,17 +9,23 @@
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
 #include <IOKit/IOLib.h>
-#include "BluetoothFirmware.h"
-extern volatile int native_gpu_addon_stage;
-static bool firmware_name(const char *name) {
-    return name && (!strcmp(name, "qca/msbtfw12.mbn") ||
+#else
+#include <string.h>
+#endif
+
+bool sheng_bt_firmware_name_valid(const char *name) {
+    return name && (!strcmp(name, "qca/hmtbtfw20.tlv") ||
+                    !strcmp(name, "qca/hmtnv20.bin") ||
+                    !strcmp(name, "qca/msbtfw12.mbn") ||
                     !strcmp(name, "qca/msbtfw12.tlv") ||
                     !strcmp(name, "qca/msnv12.bin"));
 }
+#ifdef KERNEL
+extern volatile int native_gpu_addon_stage;
 int uke_bt_firmware_read(const char *name,uint8_t **data,size_t *size) {
     if(!data || !size)return EINVAL;
     *data=NULL;*size=0;
-    if(!firmware_name(name))return ENOENT;
+    if(!sheng_bt_firmware_name_valid(name))return ENOENT;
     if(native_gpu_addon_stage<1)return EAGAIN;
     char path[160];snprintf(path,sizeof(path),"%s/%s",UKE_BT_FIRMWARE_ROOT,name+4);
     vfs_context_t ctx=vfs_context_kernel();vnode_t vp=NULL;
@@ -42,3 +50,4 @@ int uke_bt_firmware_read(const char *name,uint8_t **data,size_t *size) {
     *data=buffer;*size=length;return 0;
 }
 void uke_bt_firmware_release(uint8_t *data,size_t size) {if(data)IOFreeData(data,size);}
+#endif

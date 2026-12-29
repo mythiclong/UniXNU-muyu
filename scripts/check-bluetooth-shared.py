@@ -17,7 +17,12 @@ s = cpu.read_text()
 a = s[s.index('#define ARMCPU_SPI_SLOTS'):s.index('IOService *ArmCpu::probe')]
 b = s[s.index('static IOReturn spiAttachUnlocked'):s.index('extern "C" uint64_t armcpu_spi_count')]
 gcc = (pkg / 'Sm7675BtGcc.c').read_text().replace('#include <IOKit/IOLocks.h>', '')
-body = a + b + gcc
+probe = (pkg / 'BluetoothProbe.cpp').read_text()
+pads = probe[probe.index('constexpr uint32_t kBtEnableCfg'):probe.index('// Cliffs pinctrl')]
+mode = probe[probe.index('static unsigned bluetoothMode()'):probe.index('extern "C" void uke_bluetooth_probe')]
+usb = (pkg / 'UkeUsbBoard.cpp').read_text()
+vote = usb[usb.index('bool uke_bluetooth_clock_vote'):usb.index('bool uke_usb_reset_controller')]
+body = a + b + gcc + pads + mode + vote
 body = body.replace('__asm__ volatile ("dsb sy" ::: "memory");', '__atomic_thread_fence(__ATOMIC_SEQ_CST);')
 body = body.replace('__asm__ volatile("dsb sy" ::: "memory");', '__atomic_thread_fence(__ATOMIC_SEQ_CST);')
 
@@ -28,6 +33,18 @@ prefix = r'''
 #include <mutex>
 #include <thread>
 #include <cstdio>
+#include <cstring>
+static int shortArg = -1, longArg = -1;
+static bool PE_parse_boot_argn(const char *name, unsigned *value, size_t size) {
+    assert(size == sizeof(*value));
+    assert(!strcmp(name, "bt") || !strcmp(name, "bluetooth"));
+    int arg = !strcmp(name, "bt") ? shortArg : longArg;
+    if (arg < 0) return false;
+    *value = arg;
+    return true;
+}
+struct AppsSmmuLock { AppsSmmuLock() {} };
+static void sync() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 using IOLock = std::mutex;
 static IOLock *IOLockAlloc() { return new IOLock; }
 static void IOLockFree(IOLock *l) { delete l; }
@@ -41,6 +58,14 @@ enum {
 static uint32_t memory[0x10000 / 4];
 static uintptr_t gDist = reinterpret_cast<uintptr_t>(memory);
 static unsigned armcpu_gic_ready = 1;
+static uint8_t read8(uintptr_t base, unsigned offset) {
+    assert(base == gDist && offset < sizeof(memory));
+    return reinterpret_cast<uint8_t *>(memory)[offset];
+}
+static void write8(uintptr_t base, unsigned offset, uint8_t value) {
+    assert(base == gDist && offset < sizeof(memory));
+    reinterpret_cast<uint8_t *>(memory)[offset] = value;
+}
 static uint32_t read32(uintptr_t base, unsigned offset) {
     assert(base == gDist && offset < sizeof(memory));
     return memory[offset / 4];
@@ -51,6 +76,13 @@ static void write32(uintptr_t base, unsigned offset, uint32_t value) {
     else if (offset >= 0x180 && offset < 0x200) memory[(offset - 0x80) / 4] &= ~value;
     else memory[offset / 4] = value;
 }
+static uint64_t read64(uintptr_t base, unsigned offset) {
+    return read32(base, offset) | (uint64_t(read32(base, offset + 4)) << 32);
+}
+static void write64(uintptr_t base, unsigned offset, uint64_t value) {
+    write32(base, offset, uint32_t(value));
+    write32(base, offset + 4, uint32_t(value >> 32));
+}
 static bool waitClear(uintptr_t base, unsigned reg, uint32_t bits) {
     return !(read32(base, reg) & bits);
 }
@@ -59,13 +91,24 @@ static bool waitClear(uintptr_t base, unsigned reg, uint32_t bits) {
 tests = r'''
 static void count(void *p) { ++*static_cast<unsigned *>(p); }
 int main() {
+    assert(bluetoothMode() == 0);
+    longArg = 1;
+    assert(bluetoothMode() == 2);
+    for (shortArg = 0; shortArg <= 3; ++shortArg)
+        assert(bluetoothMode() == (shortArg == 3 ? 0u : unsigned(shortArg)));
+    assert(btEnableControl(0x3ff) == 0x3c0);
+    assert(btEnableControl(0x8800) == 0x9bc0);
+    uint32_t boardVotes = 0x20010;
+    assert(uke_bluetooth_clock_vote(&boardVotes, true) && boardVotes == 0x2005f);
+    assert(uke_bluetooth_clock_vote(&boardVotes, false) && boardVotes == 0x2001f);
     memory[1] = 31;
+    gBootAffinity = 0x100000002ULL;
     unsigned a = 0, b = 0, c = 0, d = 0;
     uint32_t flags = 0;
     uint64_t router = 0;
     /* uke UART10 INTID 616 (exclusive level), TLMM summary INTID 240 (shared level). */
     assert(!armcpu_spi_attach(616, false, count, &a, &flags, &router));
-    assert((flags & 3) == 3);
+    assert(flags == 0xa003 && router == gBootAffinity);
     assert(!armcpu_spi_share(240, count, &b));
     assert(!armcpu_spi_share(240, count, &c));
     unsigned used = gSpiUsed;
@@ -108,7 +151,7 @@ int main() {
 
     delete gSpiRegistrationLock;
     delete bt_gcc_lock;
-    puts("PASS: shared level IRQ 240 / UART10 IRQ 616 dispatch, masking, concurrent registration and SM7675 QUP1 GCC vote lifetime");
+    puts("PASS: BT modes, BT_EN, IRQ 240/616 dispatch and masking, concurrent registration and QUP1 votes");
 }
 '''
 
@@ -132,6 +175,8 @@ if result.returncode:
     inputs={
         str(cpu): hashlib.sha256((a + b).encode()).hexdigest(),
         str(pkg / 'Sm7675BtGcc.c'): hashlib.sha256(gcc.encode()).hexdigest(),
+        str(pkg / 'BluetoothProbe.cpp'): hashlib.sha256((pads + mode).encode()).hexdigest(),
+        str(pkg / 'UkeUsbBoard.cpp'): hashlib.sha256(vote.encode()).hexdigest(),
     },
     output=result.stdout,
 ), indent=2) + '\n')

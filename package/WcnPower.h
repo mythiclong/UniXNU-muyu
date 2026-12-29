@@ -4,7 +4,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-enum { UKE_WCN_WLAN=0, UKE_WCN_BLUETOOTH=1, SHENG_WCN_WLAN=0, SHENG_WCN_BLUETOOTH=1 };
+enum { SHENG_WCN_WLAN=0, SHENG_WCN_BLUETOOTH=1,
+       UKE_WCN_WLAN=SHENG_WCN_WLAN, UKE_WCN_BLUETOOTH=SHENG_WCN_BLUETOOTH };
 /* One ownership vote per radio, idempotent until put. Return positive errno. */
 int uke_wcn_power_get(unsigned radio);
 int uke_wcn_power_put(unsigned radio);
@@ -12,6 +13,7 @@ unsigned uke_wcn_power_owners(void);
 int sheng_wcn_power_get(unsigned radio);
 int sheng_wcn_power_put(unsigned radio);
 unsigned sheng_wcn_power_owners(void);
+int muyu_audio_l7b_get(void);
 int muyu_wcn_pcie_noc_vote(void);
 #ifdef __cplusplus
 }

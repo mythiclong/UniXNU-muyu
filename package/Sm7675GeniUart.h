@@ -36,7 +36,7 @@ extern "C" {
 #define SM7675_BT_GPIO_RX 43u
 #define SM7675_BT_GPIO_SW_CTRL 80u
 #define SM7675_BT_GPIO_EN 156u
-#define SM7675_BT_UART_BAUD 3000000u
+#define SM7675_BT_UART_BAUD 3200000u
 
 struct sm7675_geni_clock_io {
     void *context;

@@ -37,8 +37,6 @@ struct RailLock {
     RailLock() {lck_mtx_lock(&gUsbRailMutex);}
     ~RailLock() {lck_mtx_unlock(&gUsbRailMutex);}
 };
-uint32_t gRadioOwners;
-uint32_t gBluetoothVoted;
 bool gRailTcsUncertain;
 
 void sync() {__asm__ volatile("dsb sy" ::: "memory");}
@@ -1814,77 +1812,12 @@ void trainDpLink(const Registers &disp, const Registers &phy, DpAux &aux, int la
         if (trained) break;
     }
 }
-// OEM WCN6750 Bluetooth suppliers: AON, digital, RF common and RF 0P8
-// resolve to the same S3B provider. L7B also feeds USB/audio and S2B feeds UFS.
-struct WcnRail {const char *name; unsigned mv; bool platform; bool wlan;};
-constexpr WcnRail kBluetoothRails[] = {
-    {"ldob7", 1800, true, false}, {"smpb3", 984, false, true},
-    {"smpb1", 1856, false, true}, {"smpb2", 1256, true, true},
-    {"smpe3", 1600, false, false},
-};
-
-template <typename Submit>
-bool releaseBluetoothRails(const uint8_t *copy, size_t size, const Submit &submit) {
-    for (unsigned i = sizeof(kBluetoothRails) / sizeof(*kBluetoothRails); i-- > 0;) {
-        const auto &rail = kBluetoothRails[i];
-        const uint32_t bit = 1u << i;
-        if (!(gBluetoothVoted & bit)) continue;
-        if (!rail.platform && !(rail.wlan && (gRadioOwners & (1u << UKE_WCN_WLAN)))) {
-            QcomRpmhResource resource{};
-            const uint32_t disabled = 0;
-            if (qcom_cmd_db_find(copy, size, rail.name, &resource)) return false;
-            const uint32_t enable = resource.address + 4;
-            if (!submit(rail.name, &enable, &disabled, 1)) return false;
-        }
-        gBluetoothVoted &= ~bit;
-    }
-    return true;
-}
 } // namespace
 
-int uke_wcn_power_get(unsigned radio) {
-    if (radio > UKE_WCN_BLUETOOTH) return EINVAL;
-    RailLock guard;
-    const uint32_t owner = 1u << radio;
-    if (gRadioOwners & owner) return 0;
-    if (radio == UKE_WCN_BLUETOOTH) {
-        const bool ok = withRailTcs([](const uint8_t *copy, size_t size, uint32_t, const auto &submit) {
-            for (unsigned i = 0; i < sizeof(kBluetoothRails) / sizeof(*kBluetoothRails); ++i) {
-                const auto &rail = kBluetoothRails[i];
-                QcomRpmhResource resource{};
-                const bool found = !qcom_cmd_db_find(copy, size, rail.name, &resource);
-                const uint32_t addresses[] = {resource.address, resource.address + 4};
-                const uint32_t values[] = {rail.mv, 1};
-                if (!found || !submit(rail.name, addresses, values, 2)) {
-                    if (!gRailTcsUncertain) releaseBluetoothRails(copy, size, submit);
-                    return false;
-                }
-                gBluetoothVoted |= 1u << i;
-            }
-            return true;
-        });
-        if (!ok) return EIO;
-    }
-    gRadioOwners |= owner;
-    return 0;
-}
-
-int uke_wcn_power_put(unsigned radio) {
-    if (radio > UKE_WCN_BLUETOOTH) return EINVAL;
-    RailLock guard;
-    const uint32_t owner = 1u << radio;
-    if (radio == UKE_WCN_BLUETOOTH && gBluetoothVoted &&
-        !withRailTcs([](const uint8_t *copy, size_t size, uint32_t, const auto &submit) {
-            return releaseBluetoothRails(copy, size, submit);
-        })) return EIO;
-    gRadioOwners &= ~owner;
-    return 0;
-}
-
-unsigned uke_wcn_power_owners() {
-    RailLock guard;
-    return gRadioOwners;
-}
+// Keep the legacy board ABI on the same owner mask as PCIe Wi-Fi.
+int uke_wcn_power_get(unsigned radio) { return sheng_wcn_power_get(radio); }
+int uke_wcn_power_put(unsigned radio) { return sheng_wcn_power_put(radio); }
+unsigned uke_wcn_power_owners() { return sheng_wcn_power_owners(); }
 
 bool uke_bluetooth_clock_vote(volatile uint32_t *reg, bool enabled) {
     // QUP1 AHB/core gates are shared with the other serial engines. Retain

@@ -1,0 +1,15 @@
+{
+  "device": "muyu",
+  "chipset": "WCN7850",
+  "source": "linux-firmware, uncompressed Hamilton 2.0 files from xiaomi-pad-7-pro-linux/kernel/firmware/qca",
+  "files": {
+    "hmtbtfw20.tlv": {
+      "bytes": 265828,
+      "sha256": "b3d31cdd128b90159c9c1eaf9d94b399170dba9636c2bd76857e6d2b99f6ccbb"
+    },
+    "hmtnv20.bin": {
+      "bytes": 9492,
+      "sha256": "d2efc2ea06d7b69a42255d5a9294840f58ea4c9aad8a7f8c07ca033f2e2f1975"
+    }
+  }
+}

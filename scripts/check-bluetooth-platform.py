@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the production SM7675 UART10 clock, SMMU bypass and WCN6750 firmware filter with a register model."""
+"""Exercise the production UART10 clocks, SMMU bypass and WCN7850 firmware filter."""
 from pathlib import Path
 import hashlib
 import json
@@ -9,7 +9,8 @@ root = Path(__file__).resolve().parents[1]
 pkg = root / 'package'
 out = root / 'drivers/QcaBluetooth/out/platform-test'
 out.mkdir(parents=True, exist_ok=True)
-sources = [pkg / 'Sm7675GeniUart.c', pkg / 'BluetoothFirmware.c', pkg / 'tests/bluetooth_platform.c']
+sources = [pkg / 'Sm7675GeniUart.c', pkg / 'UkeBluetoothClock.c',
+           pkg / 'BluetoothFirmware.c', pkg / 'tests/bluetooth_platform.c']
 subprocess.run(
     ['clang', '-std=c11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
      '-fsanitize=address,undefined', '-I' + str(pkg), *map(str, sources),

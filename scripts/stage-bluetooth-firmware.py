@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage pinned uke WCN6750 Bluetooth firmware under the kernel's Data addon prefix."""
+"""Stage pinned uke or muyu Bluetooth firmware under the kernel's Data addon prefix."""
 import argparse
 import hashlib
 import json
@@ -13,6 +13,7 @@ import urllib.request
 root = Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('output', type=Path)
+p.add_argument('--device', choices=('uke', 'muyu'), default='uke')
 p.add_argument('--source', type=Path, default=root / '.cache/firmware/qca')
 p.add_argument('--btfm', type=Path, default=None,
                help='optional Xiaomi Pad 7 BTFM.bin FAT image to extract missing firmware files from')
@@ -20,12 +21,18 @@ p.add_argument('--fetch', action='store_true',
                help='fetch missing inputs when the manifest declares a repository and commit')
 a = p.parse_args()
 
-manifest = json.loads((root / 'firmware/bluetooth/manifest.json').read_text())
+filename = 'manifest-muyu.json' if a.device == 'muyu' else 'manifest.json'
+manifest = json.loads((root / 'firmware/bluetooth' / filename).read_text())
+if manifest['device'] != a.device:
+    raise SystemExit('Bluetooth manifest device mismatch')
+if a.device == 'muyu' and set(manifest['files']) != {'hmtbtfw20.tlv', 'hmtnv20.bin'}:
+    raise SystemExit('Expected exactly the Hamilton 2.0 patch and NVM')
 prefix = re.search(r'^#define (?:UKE|SHENG)_BT_FIRMWARE_PREFIX "([^"]+)"$',
                    (root / 'package/BluetoothFirmware.h').read_text(), re.M).group(1)
 staged = {}
 for name, expected in manifest['files'].items():
-    if not re.fullmatch(r'msbtfw[0-9a-f]{2}\.(mbn|tlv)|msnv[0-9a-f]{2}\.(bin|b[0-9a-f]{2,4})', name):
+    if a.device == 'uke' and not re.fullmatch(
+            r'msbtfw[0-9a-f]{2}\.(mbn|tlv)|msnv[0-9a-f]{2}\.(bin|b[0-9a-f]{2,4})', name):
         raise SystemExit('Unsupported Bluetooth firmware name: ' + name)
     source = a.source / name
     fetched = False

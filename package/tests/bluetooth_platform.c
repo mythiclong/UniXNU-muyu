@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Host register-model verification for SM7675 UART10 RCG, apps-SMMU bypass (SID 0x423),
- * and WCN6750 firmware filename validation. */
+ * and WCN7850 firmware filename validation. */
 #include "Sm7675GeniUart.h"
+#include "UkeBluetoothClock.h"
 #include "SmmuBypass.h"
 #include "BluetoothFirmware.h"
 #include <assert.h>
@@ -74,6 +75,10 @@ int main(void) {
     /* 1. SM7675 UART10 RCG rates, DFS handoff, invalid baud and bounded timeout. */
     struct sm7675_geni_clock_io clock = {m, rd_clk, wr_clk, delay_us};
     uint32_t hz = 0;
+    assert(SM7675_BT_UART_BAUD == 3200000u);
+    struct uke_bluetooth_clock_io board = {m, rd_clk, wr_clk, delay_us};
+    assert(!uke_bluetooth_clock_source(&board, 115200, &hz) && hz == 7372800);
+    assert(!uke_bluetooth_clock_source(&board, SM7675_BT_UART_BAUD, &hz) && hz == 51200000);
     const uint32_t rates[] = {115200, 3000000, 3200000, 4000000};
     const uint32_t freqs[] = {7372800, 48000000, 51200000, 64000000};
     const uint32_t root = SM7675_GCC_QUP1_S2_CMD_RCGR;
@@ -118,16 +123,18 @@ int main(void) {
     struct smmu_plan bad = smmu_plan_bypass(&smmu, SM7675_QUP1_SID, 0x8c0100000ULL, 32768);
     assert(bad.error != NULL);
 
-    /* 3. WCN6750 (Moselle) firmware filename validator. */
+    /* 3. Only the pinned files, including the generic Hamilton NVM fallback. */
     assert(sheng_bt_firmware_name_valid("qca/msbtfw12.mbn"));
     assert(sheng_bt_firmware_name_valid("qca/msbtfw12.tlv"));
     assert(sheng_bt_firmware_name_valid("qca/msnv12.bin"));
-    assert(sheng_bt_firmware_name_valid("qca/msnv12.b01"));
-    assert(sheng_bt_firmware_name_valid("qca/msnv12.b0102"));
+    assert(sheng_bt_firmware_name_valid("qca/hmtbtfw20.tlv"));
+    assert(sheng_bt_firmware_name_valid("qca/hmtnv20.bin"));
     assert(!sheng_bt_firmware_name_valid(NULL));
     assert(!sheng_bt_firmware_name_valid(""));
-    assert(!sheng_bt_firmware_name_valid("qca/hmtbtfw20.tlv"));
-    assert(!sheng_bt_firmware_name_valid("qca/hmtnv20.bin"));
+    assert(!sheng_bt_firmware_name_valid("qca/hmtbtfw21.tlv"));
+    assert(!sheng_bt_firmware_name_valid("qca/hmtnv20.b1234"));
+    assert(!sheng_bt_firmware_name_valid("qca/../hmtnv20.bin"));
+    assert(!sheng_bt_firmware_name_valid("qca/hmtnv20.bin.bak"));
     assert(!sheng_bt_firmware_name_valid("../msbtfw12.mbn"));
     assert(!sheng_bt_firmware_name_valid("qca/MSBTFW12.mbn"));
     assert(!sheng_bt_firmware_name_valid("qca/msnv12.b1"));
@@ -135,6 +142,6 @@ int main(void) {
     assert(!sheng_bt_firmware_name_valid("qca/msbtfw12.bin"));
 
     free(m);
-    puts("PASS: SM7675 UART10 RCG rates/DFS/timeout, apps-SMMU SID 0x423 bypass sharing and WCN6750 firmware filter");
+    puts("PASS: UART10 3.2 Mbaud/DFS/timeout, apps-SMMU SID 0x423 sharing and WCN7850 firmware filter");
     return 0;
 }

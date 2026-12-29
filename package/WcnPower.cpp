@@ -1,20 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Shared WCN6750 power ownership for Xiaomi Pad 7 (uke / SM7675 "cliffs").
- *
- * Implements the upstream WcnPower.h interface (sheng_wcn_power_get / put / owners)
- * over uke's verified hardware power graph:
- *   1. PMK8550 sleep clock on SPMI v7 EE 0, SID 0, PPID 0x0ba (gpio3, func 1, VIN0, output, no bias),
- *      reusing BootResetCore.h's SPMI arbiter helpers (verified in Allenwdk/UniXNU-uke WifiProbe.cpp).
- *   2. Five unique RPMh VRM rails backing the eight OEM bt_wcn6750 supplies in live-os4.dts:
- *        ldob7 (vddio)                                 1800 mV (PMXR2230 L7B)
- *        smpb3 (vddaon/vddbtcxmx/vddrfacmn/vddrfa0p8)   984 mV (PMXR2230 S3B)
- *        smpb1 (vddrfa1p7)                             1856 mV (PMXR2230 S1B)
- *        smpb2 (vddrfa1p2)                             1256 mV (PMXR2230 S2B)
- *        smpe3 (vddrfa2p2)                             1600 mV (PMR735A  S3E)
- *      Submitted through SM7675 apps RSC DRV-2 (0x17a20000, tcs-offset 0xd00, v3.2) using
- *      48 KiB cmd-db reads (cliffs aborts past 0xc000) and the strict __tcs_set_trigger()
- *      clear order (clear TRIGGER, then clear ENABLE). Each rail packs mode+voltage+enable
- *      into one 3-command TCS request, rotating active TCS 0 and 1 (USB owns TCS 2). */
+/* Xiaomi Pad 7 Pro (muyu): WCN7850 PCIe and Bluetooth share a PMK8550
+ * sleep clock and six RPMh votes. L7B also powers the amplifiers and USB. */
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -167,13 +153,13 @@ struct WcnRail {
 
 /* Six unique RPMh rails backing Xiaomi Pad 7 Pro (muyu, SM8635 cliffs) WCN7850 PMU supplies
  * verified verbatim against live tablet DT (cnss-kiwi@b0000000 + rpmh-regulator-*):
- *   smpe3 (VDD/VDDAON)     940 mV (range 940..1003 mV — NEVER drive 1600 mV!)
+ *   smpe3 (VDD/VDDAON)     940 mV (range 940..1003 mV)
  *   ldob7 (VDDIO)         1800 mV
  *   ldob5 (VDDIO1P2)      1200 mV
  *   smpb3 (VDDDIG)         976 mV
  *   smpb2 (VDDRFA1P2)     1316 mV
  *   smpb1 (VDDRFA1P8)     1864 mV */
-constexpr WcnRail kUkeWcnRails[] = {
+constexpr WcnRail kMuyuWcnRails[] = {
     {"smpe3", 940},
     {"ldob7", 1800},
     {"ldob5", 1200},
@@ -181,6 +167,7 @@ constexpr WcnRail kUkeWcnRails[] = {
     {"smpb2", 1316},
     {"smpb1", 1864},
 };
+static_assert(kMuyuWcnRails[0].mv == 940, "muyu S3E voltage");
 
 /* SM7675 apps RSC DRV-2 (0x17a20000, tcs-offset 0xd00, v3.2). */
 constexpr uint64_t kRscBase = 0x17a20000ULL;
@@ -237,11 +224,14 @@ bool submitTcs(const Window &rsc, unsigned tcsIndex, const uint32_t *addr, const
     return ok;
 }
 
-int powerRails(bool shared, bool on = true) {
+// Protected by wcnLock. Either client can establish the boot-lifetime 1.8 V
+// vote. A radio owner alone proves nothing when bt-rails=0.
+bool l7bVoted;
+int powerRails(bool shared, bool on = true, bool audioOnly = false) {
     if (!shared) return 0;
     unsigned railsArg = 1;
     PE_parse_boot_argn("bt-rails", &railsArg, sizeof(railsArg));
-    if (!railsArg) return 0;
+    if (!audioOnly && !railsArg) return 0;
 
     uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
     if (!db) return -ENOMEM;
@@ -257,21 +247,26 @@ int powerRails(bool shared, bool on = true) {
     if (((r32(rsc, 0) >> 16) & 0xffu) != 3u) { rc = -ENOTSUP; goto out; }
 
     {
-        const unsigned count = (unsigned)(sizeof(kUkeWcnRails) / sizeof(kUkeWcnRails[0]));
+        const unsigned count = sizeof(kMuyuWcnRails) / sizeof(kMuyuWcnRails[0]);
         for (unsigned step = 0; step < count; ++step) {
             const unsigned i = on ? step : (count - 1u - step);
+            const auto &rail = kMuyuWcnRails[i];
+            const bool l7b = !strcmp(rail.name, "ldob7");
+            // L7B is boot-on. Even rollback before audio starts must leave USB powered.
+            if (audioOnly && !l7b) continue;
+            if (l7b && (!on || l7bVoted)) continue;
             uint32_t address = 0;
-            if (!cmdDbFind(db, kCmdDbSize, kUkeWcnRails[i].name, &address)) {
-                printf("[wcn-power] missing cmd-db rail %s\n", kUkeWcnRails[i].name);
+            if (!cmdDbFind(db, kCmdDbSize, rail.name, &address)) {
+                printf("[wcn-power] missing cmd-db rail %s\n", rail.name);
                 rc = -ENOENT;
                 break;
             }
             /* Rotate active TCS 0 and 1 (TCS 2 belongs to USB; <= 3 requests per TCS). */
-            const unsigned tcs = step & 1u;
+            const unsigned tcs = audioOnly ? 0u : (step & 1u); // ADSP proxy votes use TCS 1.
             bool ok;
             if (on) {
                 const uint32_t addrs[3] = {address + 8u, address, address + 4u};
-                const uint32_t vals[3] = {7u, kUkeWcnRails[i].mv, 1u};
+                const uint32_t vals[3] = {7u, rail.mv, 1u};
                 ok = submitTcs(rsc, tcs, addrs, vals, 3);
             } else {
                 const uint32_t addrs[1] = {address + 4u};
@@ -279,10 +274,12 @@ int powerRails(bool shared, bool on = true) {
                 ok = submitTcs(rsc, tcs, addrs, vals, 1);
             }
             if (!ok) {
-                printf("[wcn-power] rpmh rail %s on=%u failed on tcs=%u\n", kUkeWcnRails[i].name, (unsigned)on, tcs);
+                printf("[wcn-power] rpmh rail %s on=%u failed on tcs=%u\n", rail.name, (unsigned)on, tcs);
                 rc = -EIO;
                 break;
             }
+            // Rollback of any later rail deliberately leaves L7B enabled.
+            if (l7b) l7bVoted = true;
         }
     }
 out:
@@ -295,6 +292,8 @@ out:
 /* ---- WCN ownership state machine (host-tested verbatim by scripts/check-wcn-power.py) ---- */
 IOLock *gWcnLock;
 unsigned gWcnOwners;
+// A failed final put can leave only some rails enabled. Repair before reuse.
+bool gWcnRestore;
 IOLock *wcnLock() {
     IOLock *lock = __atomic_load_n(&gWcnLock, __ATOMIC_ACQUIRE);
     if (lock) return lock;
@@ -312,6 +311,10 @@ extern "C" int sheng_wcn_power_get(unsigned radio) {
     if (!lock) return ENOMEM;
     IOLockLock(lock);
     const unsigned bit = 1u << radio;
+    if (gWcnRestore) {
+        if (powerRails(true, true)) { IOLockUnlock(lock); return EIO; }
+        gWcnRestore = false;
+    }
     if (gWcnOwners & bit) { IOLockUnlock(lock); return 0; }
     int error = 0;
     bool railsAttempted = false;
@@ -333,7 +336,8 @@ extern "C" int sheng_wcn_power_put(unsigned radio) {
     const unsigned bit = 1u << radio;
     int error = 0;
     if ((gWcnOwners & bit) && !(gWcnOwners & ~bit)) {
-        if (powerRails(true, false)) error = EIO;
+        gWcnRestore = powerRails(true, false) != 0;
+        if (gWcnRestore) error = EIO;
     }
     if (!error) gWcnOwners &= ~bit;
     IOLockUnlock(lock);
@@ -348,6 +352,17 @@ extern "C" unsigned sheng_wcn_power_owners(void) {
     return owners;
 }
 /* ---- end WCN ownership state machine ---- */
+
+// The board declares L7B boot-on. Keep this vote for the boot lifetime: USB
+// and other consumers outside gWcnOwners also rely on the same 1.8 V supply.
+extern "C" int muyu_audio_l7b_get(void) {
+    IOLock *lock = wcnLock();
+    if (!lock) return ENOMEM;
+    IOLockLock(lock);
+    const int error = l7bVoted ? 0 : -powerRails(true, true, true);
+    IOLockUnlock(lock);
+    return error;
+}
 
 /* Vote the PCIe NoC BCM (SN7) active bandwidth for WCN7850 PCIe0 DMA using
  * the same 48 KiB cliffs-safe cmd-db copy and RSC DRV-2 TCS 0 path. */
@@ -382,7 +397,12 @@ extern "C" int muyu_wcn_pcie_noc_vote(void) {
             vote = x < 1 ? 1u : x > 0x3fffu ? 0x3fffu : (uint32_t)x;
         }
         const uint32_t val = (1u << 30) | (1u << 29) | (vote << 14) | vote;
-        if (!submitTcs(rsc, 0, &addr, &val, 1)) {
+        IOLock *lock = wcnLock();
+        if (!lock) { rc = -ENOMEM; goto out; }
+        IOLockLock(lock);
+        const bool ok = submitTcs(rsc, 0, &addr, &val, 1);
+        IOLockUnlock(lock);
+        if (!ok) {
             printf("[wcn-power] SN7 BCM vote failed\n");
             rc = -EIO;
         }

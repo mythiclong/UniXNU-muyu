@@ -15,6 +15,8 @@
 #include "qbt_geni.h"
 #include "qbt_transport.h"
 #include "UkeBluetoothClock.h"
+#include "Sm7675GeniUart.h"
+#include "BluetoothDiag.h"
 #include "SmmuBypass.h"
 #include "UkeUsbBoard.h"
 #include "WcnPower.h"
@@ -24,8 +26,9 @@ extern "C" int armcpu_spi_attach(uint32_t,bool,void(*)(void *),void *,uint32_t *
 extern "C" int armcpu_spi_share(uint32_t,void(*)(void *),void *);
 extern "C" int armcpu_spi_mask(uint32_t,bool);
 extern "C" volatile int native_gpu_addon_stage;
-extern "C" volatile int32_t native_wifi_wpss_stats[16];
+extern "C" volatile uint32_t native_wifi_stats[29] __attribute__((weak_import));
 extern "C" {
+BluetoothDiag native_bt_diag;
 volatile uint64_t native_bluetooth_stats[32];
 uint8_t native_bluetooth_boot_rx[512];
 volatile uint32_t native_bluetooth_boot_rx_length;
@@ -54,14 +57,14 @@ struct Bluetooth {
     struct qbt_geni geni;
     struct qbt *core;
     uint64_t rx_sequence;
-    uint32_t pending,rx_wake,power_request,started;
+    uint32_t pending,rx_wake,power_request,started,firmwareMask;
     unsigned log,baud;
     uint8_t address[6];
-    bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback;
+    bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback,transport;
     uint8_t loop_rx[kLoopbackBytes];unsigned loop_length;
 } bt;
-constexpr unsigned kRx=43,kBtEnable=156,kSwCtrl=80;
-constexpr uint32_t kBtEnableCfg=1u|(1u<<9); // OEM bt_en: 2 mA, pull down, output
+constexpr unsigned kRx=SM7675_BT_GPIO_RX,kBtEnable=SM7675_BT_GPIO_EN,kSwCtrl=SM7675_BT_GPIO_SW_CTRL;
+constexpr uint32_t kBtEnableCfg=(7u<<6)|(1u<<9); // muyu: 16 mA, no bias, output
 constexpr uint32_t kTlmmPadConfig=0x3ff;
 constexpr uint32_t kEgpioPresent=1u<<11,kEgpioAppsOwner=1u<<12;
 
@@ -195,7 +198,9 @@ size_t rxBytes(void *,const uint8_t *bytes,size_t n) {
     }
     bt.rx_sequence+=n;return qbt_receive(bt.core,bytes,n);
 }
-size_t nativeRx(void *,const uint8_t *bytes,size_t n){return qbt_transport_receive(bytes,(uint32_t)n);}
+size_t nativeRx(void *,const uint8_t *bytes,size_t n){
+    return bt.transport ? qbt_transport_receive(bytes,(uint32_t)n) : n;
+}
 size_t writeUart(void *,const uint8_t *p,size_t n){return qbt_geni_write(&bt.geni,p,n);}
 bool drained(void *){return bt.gated || qbt_geni_drained(&bt.geni);}
 int flow(void *,bool enabled){qbt_geni_set_flow(&bt.geni,enabled);return 0;}
@@ -239,7 +244,7 @@ int clockVote(void *,bool enabled) {
     if(bt.gated)return 0;
     uint64_t sequence=bt.rx_sequence;
     int e=quiesce();if(e)return e;
-    if(sequence!=bt.rx_sequence || qbt_transport_tx_pending()) {qbt_geni_resume(&bt.geni);return -EBUSY;}
+    if(sequence!=bt.rx_sequence || (bt.transport && qbt_transport_tx_pending())) {qbt_geni_resume(&bt.geni);return -EBUSY;}
     volatile uint32_t *r=bt.tlmm.va+kRx*4096/4;
     // Program the target and trigger with parent delivery masked.
     const uint32_t config=rxWakeControl(r[2]);
@@ -271,7 +276,14 @@ int setRate(void *,uint32_t baud) {
 void *allocate(void *,size_t n){return IOMallocData(n);}
 void release(void *,void *p,size_t n){IOFreeData(p,n);}
 int firmware(void *,const char *name,const uint8_t **data,size_t *size) {
-    uint8_t *bytes=nullptr;int e=uke_bt_firmware_read(name,&bytes,size);*data=bytes;return -e;
+    uint8_t *bytes=nullptr;
+    int e=uke_bt_firmware_read(name,&bytes,size);
+    if(!e) {
+        if(!strcmp(name,"qca/hmtbtfw20.tlv"))bt.firmwareMask|=1u;
+        if(!strcmp(name,"qca/hmtnv20.bin"))bt.firmwareMask|=2u;
+        btCache(native_bt_diag.firmware,bt.firmwareMask);
+    }
+    *data=bytes;return -e;
 }
 void firmwarePut(void *,const uint8_t *data,size_t size){uke_bt_firmware_release(const_cast<uint8_t *>(data),size);}
 void log(void *,int level,const char *line){if(level<=3 || bt.log)printf("[bluetooth] %s\n",line);}
@@ -295,7 +307,9 @@ bool address() {
         uint32_t wire=0,baud=0;
         if(encoding && encoding->getLength()==4)memcpy(&wire,encoding->getBytesNoCopy(),4);
         if(speed && speed->getLength()==4)memcpy(&baud,speed->getBytesNoCopy(),4);
-        if(node && wire==1 && baud==3000000) {
+        // Controller-only mode needs a local address but no published radio.
+        published=node && wire==1 && baud==SM7675_BT_UART_BAUD;
+        if(published && bt.transport) {
             published=chosen->setProperty("mac-address-bluetooth0",bt.address,6) &&
                 node->setProperty("local-mac-address",bt.address,6);
             if(published && !bt.radio) {
@@ -322,7 +336,6 @@ int resources() {
     if(bt.resources)return 0;
     if(!map(bt.gcc,0x100000,0x80000) || !map(bt.uart,0x888000,0x4000) ||
         !map(bt.wrapper,0x8c0000,0x2000) || !map(bt.tlmm,0xf100000,0x9d000) || !map(bt.smmu,0x15000000,0xd0000))return -ENOMEM;
-    if(!address())return -ENOENT;
     const IOOptionBits options=static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous)|static_cast<IOOptionBits>(kIOMemoryMapperNone);
     if(!bt.dma)bt.dma=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,options,kDmaBytes,4096);
     if(!bt.dma)return -ENOMEM;
@@ -384,13 +397,17 @@ uint32_t linePins() {
     for(unsigned i=0;i<sizeof(pins);i++)bits|=(bt.tlmm.va[(pins[i]*4096u+4)/4]&1u)<<i;
     return bits;
 }
+void bootStage(uint32_t stage) {
+    native_bluetooth_stats[14]=stage;
+    btCache(native_bt_diag.stage,stage);
+}
 int prepareEngine() {
     uint8_t *bytes=static_cast<uint8_t *>(bt.dma->getBytesNoCopy());
     struct qbt_dma_buffer tx={bytes,bt.dma_address,QBT_GENI_TX_SIZE},rx[QBT_GENI_RX_COUNT];
     for(unsigned i=0;i<QBT_GENI_RX_COUNT;i++)rx[i]={bytes+4096+i*QBT_GENI_RX_SIZE,bt.dma_address+4096+i*QBT_GENI_RX_SIZE,QBT_GENI_RX_SIZE};
     struct qbt_geni_ops ops={nullptr,urd,uwr,dmaBarrier,dmaSync,nowNs,irqMask,wake,rxBytes};
     int e=qbt_geni_prepare(&bt.geni,&ops,&tx,rx);if(e)return e;
-    native_bluetooth_stats[14]=5;
+    bootStage(5);
     uint32_t hz;struct uke_bluetooth_clock_io clocks={nullptr,grd,gwr,delay};
     e=uke_bluetooth_clock_source(&clocks,115200,&hz);if(e)return e;
     e=qbt_geni_set_rate(&bt.geni,115200,hz,16);if(e)return e;
@@ -433,20 +450,24 @@ int loopbackCheck() {
 }
 int powerOn() {
     if(bt.powered)return 0;
-    native_bluetooth_stats[14]=1;int e=resources();if(e)return e;
-    native_bluetooth_stats[14]=2;
-    e=uke_wcn_power_get(UKE_WCN_BLUETOOTH);if(e)return -e;
+    bt.firmwareMask=0;
+    btCache(native_bt_diag.firmware,0u);
+    btCache(native_bt_diag.cleanup,0u);
+    bootStage(1);
+    int e=resources();if(e)return e;
+    bootStage(2);
+    e=sheng_wcn_power_get(SHENG_WCN_BLUETOOTH);if(e)return -e;
     bt.powered=true;bt.gated=true;
-    native_bluetooth_stats[14]=3;
+    bootStage(3);
     pin(40,0);pin(41,1);pin(42,3);pin(43,1);
-    pin(kSwCtrl,0);
+    pin(kSwCtrl,1u); // GPIO80 input with pull-down
     if(!setBtEnable(false))return -EIO;
     // Match the stock power driver's cold sequence before opening ttyHS0.
     IOSleep(150);
     if(!serialClock(true))return -EIO;
     bt.gated=false;
     native_bluetooth_stats[11]=urd(nullptr,0x68);native_bluetooth_stats[12]=bt.wrapper.va[1];
-    native_bluetooth_stats[13]=grd(nullptr,0x52010);native_bluetooth_stats[14]=4;
+    native_bluetooth_stats[13]=grd(nullptr,0x52010);bootStage(4);
     if(bt.wrapper.va[1]<0x20050000)return -ENOTSUP;
     if(((urd(nullptr,0x68)>>8)&255)!=2)return -ENXIO;
     e=stopEngine();if(e)return e;
@@ -458,20 +479,21 @@ int powerOn() {
     // opens. Keep the pads parked until BT_EN has settled, then start RX once.
     const uint32_t swLow=(bt.tlmm.va[(kSwCtrl*4096+4)/4]&1u);
     if(!setBtEnable(true))return -EIO;
-    IOSleep(50);
+    IOSleep(100);
     printf("[bluetooth] SW_CTRL=%u (low=%u)\n", (bt.tlmm.va[(kSwCtrl*4096+4)/4]&1u), swLow);
     pin(40,1u<<2);pin(41,(1u<<2)|1u);pin(42,(1u<<2)|3u);pin(43,1u<<2);
     disarmRxWake();
     e=qbt_geni_start(&bt.geni);if(e)return e;
     bt.initializing=true;
     qbt_geni_set_flow(&bt.geni,true);
-    native_bluetooth_stats[14]=6;
+    bootStage(6);
     const uint32_t ios=urd(nullptr,kGeniIos);
     // Kick one ROM query if the UART sees deasserted CTS. Keep RX ready.
-    // qbt_boot_soc restores normal flow control when it changes to 3 Mbaud.
+    // qbt_boot_soc restores normal flow control at operating speed.
     const bool kickRom=(ios&kGeniCtsHigh)!=0;
     if(kickRom)qbt_geni_set_flow(&bt.geni,false);
     native_bluetooth_boot_state[0]=linePins();
+    btCache(native_bt_diag.pins,native_bluetooth_boot_state[0]);
     native_bluetooth_boot_state[1]=__atomic_load_n(&native_bluetooth_boot_rx_length,__ATOMIC_ACQUIRE);
     if(bt.log>=2) {
         printf("[bluetooth rom] pre pins=%02x ios=%08x rfr=%08x clk=%08x/%08x src=%u sample=%u loop=%05x rx=%u cts_override=%u bt_en=%08x/%08x\n",
@@ -481,7 +503,7 @@ int powerOn() {
                bt.tlmm.va[kBtEnable*4096/4], bt.tlmm.va[(kBtEnable*4096+4)/4]);
     }
     const qbt_geni_stats before=bt.geni.stats;
-    e=qbt_boot_soc(bt.core,QBT_SOC_WCN7850,3000000,bt.address);
+    e=qbt_boot_soc(bt.core,QBT_SOC_WCN7850,SM7675_BT_UART_BAUD,bt.address);
     bt.initializing=false;
     if(kickRom && e && bt.geni.state==QBT_GENI_RUN)qbt_geni_set_flow(&bt.geni,true);
     if(bt.log>=2 || e) {
@@ -531,11 +553,11 @@ int powerOff() {
     pin(40,0);pin(41,1);pin(42,3);pin(43,1);
     IOSleep(100);
     int retired=bt.clocked?stopEngine():0;if(!e)e=retired;
-    if(retired)return e;
     bt.gated=serialClock(false);
-    if(!bt.gated)return e ? e : -EIO;
+    if(!bt.gated && !e)e=-EIO;
     bt.powered=false;__atomic_store_n(&bt.rx_wake,0u,__ATOMIC_RELEASE);
-    int released=uke_wcn_power_put(UKE_WCN_BLUETOOTH);if(!e)e=-released;
+    int released=sheng_wcn_power_put(SHENG_WCN_BLUETOOTH);if(!e)e=-released;
+    btCache(native_bt_diag.cleanup,(uint32_t)e);
     return e;
 }
 int requestPower(void *,bool enabled) {
@@ -543,15 +565,42 @@ int requestPower(void *,bool enabled) {
     if(!__atomic_compare_exchange_n(&bt.power_request,&expected,enabled?1u:2u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return EBUSY;
     wake(nullptr);return 0;
 }
+void cacheStats(const qbt_stats &stats) {
+    auto &d=native_bt_diag;
+    const unsigned owners=sheng_wcn_power_owners();
+    btCache(d.owners,owners);
+    btCache(d.powered,(uint32_t)bt.powered);
+    btCache(d.baud,bt.baud);
+    btCache(d.tx,stats.tx_bytes);
+    btCache(d.rx,stats.rx_bytes);
+    btCache(d.timeouts,stats.timeouts);
+    btCache(d.sent,(uint32_t)stats.tlv_sent);
+    btCache(d.acks,(uint32_t)stats.tlv_acks);
+    btCache(d.status,(uint32_t)stats.tlv_final_status);
+    btCache(d.lineErrors,bt.geni.stats.line_errors);
+    btCache(d.dmaErrors,bt.geni.stats.dma_errors);
+    native_bluetooth_stats[21]=owners;
+}
+void recordState(uint32_t state,int error) {
+    native_bluetooth_stats[1]=(uint64_t)(int64_t)error;
+    native_bluetooth_stats[0]=state;
+    btCache(native_bt_diag.error,(uint32_t)error);
+    btCache(native_bt_diag.state,state);
+}
 void powerResult(bool enabled,int error) {
     struct qbt_info info;qbt_get_info(bt.core,&info);
     native_bluetooth_stats[17]=info.product;native_bluetooth_stats[18]=info.soc;
     native_bluetooth_stats[19]=((uint32_t)info.rom<<16)|info.patch;
-    if(enabled && !error)native_bluetooth_stats[14]=7;
-    qbt_transport_power_result(enabled,error<0?-error:error,info.firmware,info.baud);
+    if(enabled && !error)bootStage(7);
+    if(bt.transport)qbt_transport_power_result(enabled,error<0?-error:error,info.firmware,info.baud);
     native_bluetooth_stats[20]=(unsigned)bt.powered|((unsigned)bt.gated<<1)|((unsigned)bt.clocked<<2);
-    native_bluetooth_stats[21]=uke_wcn_power_owners();
-    native_bluetooth_stats[0]=error?3:enabled?2:0;native_bluetooth_stats[1]=(uint64_t)(int64_t)error;
+    btCache(native_bt_diag.product,info.product);
+    btCache(native_bt_diag.soc,info.soc);
+    btCache(native_bt_diag.rom,(uint32_t)info.rom);
+    btCache(native_bt_diag.patch,(uint32_t)info.patch);
+    struct qbt_stats stats;qbt_get_stats(bt.core,&stats);
+    cacheStats(stats);
+    recordState(error?3:enabled?2:0,error);
     printf("[bluetooth] power=%u state=%u error=%d baud=%u soc=%x rom=%x firmware=%s\n",
            enabled, error ? 3 : info.state, error, info.baud, info.soc, info.rom, info.firmware);
     if(error && bt.geni.error)printf("[bluetooth uart] error=%d irq=%x/%x/%x/%x\n",bt.geni.error,bt.geni.fault_irq[0],bt.geni.fault_irq[1],bt.geni.fault_irq[2],bt.geni.fault_irq[3]);
@@ -559,31 +608,36 @@ void powerResult(bool enabled,int error) {
 void worker(void *,wait_result_t) {
     thread_set_thread_name(current_thread(),"bluetooth");
     struct qbt_platform ops={nullptr,allocate,release,nowNs,writeUart,drained,setRate,flow,clockVote,pump,waitUntil,nativeRx,firmware,firmwarePut,log,nullptr};
-    bt.core=qbt_create(&ops);if(!bt.core){native_bluetooth_stats[0]=3;return;}
-    struct qbt_transport_ops transport={nullptr,wake,requestPower};
-    int e=qbt_transport_init(&transport);if(e){native_bluetooth_stats[0]=3;return;}
-    while(native_gpu_addon_stage<1)waitUntil(nullptr,nowNs(nullptr)+10000000ULL);
+    bt.core=qbt_create(&ops);if(!bt.core){recordState(3,-ENOMEM);return;}
+    if(bt.transport) {
+        struct qbt_transport_ops transport={nullptr,wake,requestPower};
+        int error=qbt_transport_init(&transport);
+        if(error){recordState(3,-error);return;}
+    }
+    while(native_gpu_addon_stage==0)waitUntil(nullptr,nowNs(nullptr)+10000000ULL);
     /* Wi-Fi settles WLAN_EN and the shared supplies first; its failure stage is negative. */
-    unsigned wifi=3;PE_parse_boot_argn("uke-wifi",&wifi,sizeof(wifi));
-    if(wifi && wifi<=3) {
+    unsigned wifi=0;PE_parse_boot_argn("wifi",&wifi,sizeof(wifi));
+    if(wifi>=2 && native_wifi_stats) {
         uint64_t end=nowNs(nullptr)+15000000000ULL;
         while(nowNs(nullptr)<end) {
-            int32_t stage=(int32_t)native_wifi_wpss_stats[0];
-            if(stage<0 || stage>=13)break;
+            int32_t stage=(int32_t)native_wifi_stats[0];
+            if(stage<0 || stage>=17)break;
             waitUntil(nullptr,nowNs(nullptr)+10000000ULL);
         }
     }
-    e=powerOn();if(e)(void)powerOff();powerResult(true,e);
+    int e=native_gpu_addon_stage<0 ? -ENOENT : powerOn();
+    if(e)(void)powerOff();
+    powerResult(true,e);
     uint64_t health=nowNs(nullptr)+1000000000ULL,closeAt=0;
     for(;;) {
         uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
         if(command){e=command==1?powerOn():powerOff();if(e && command==1)(void)powerOff();powerResult(command==1,e);}
         if(bt.powered) {
-            pump(nullptr);bool active=qbt_transport_active();
+            pump(nullptr);bool active=bt.transport && qbt_transport_active();
             if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}
             uint8_t tx[2048];size_t room=qbt_transmit_capacity(bt.core);
             if(room>sizeof(tx))room=sizeof(tx);
-            if(room){uint32_t n=qbt_transport_tx_take(tx,(uint32_t)room);if(n && qbt_transmit(bt.core,tx,n))e=-EIO;}
+            if(bt.transport && room){uint32_t n=qbt_transport_tx_take(tx,(uint32_t)room);if(n && qbt_transmit(bt.core,tx,n))e=-EIO;}
             qbt_step(bt.core);
             struct qbt_info info;qbt_get_info(bt.core,&info);
             if(info.state==3 || bt.geni.state==QBT_GENI_FAILED || (closeAt && nowNs(nullptr)>=closeAt)) {
@@ -595,7 +649,7 @@ void worker(void *,wait_result_t) {
                        (unsigned long long)native_bluetooth_ibs[2], (unsigned long long)native_bluetooth_ibs[3],
                        (unsigned long long)native_bluetooth_ibs[4], (unsigned long long)native_bluetooth_ibs[5],
                        (unsigned long long)native_bluetooth_ibs[6], (unsigned long long)native_bluetooth_ibs[7]);
-                (void)powerOff();powerResult(false,error);closeAt=0;
+                int cleanup=powerOff();powerResult(false,error?error:cleanup);closeAt=0;
             }
         }
         uint64_t t=nowNs(nullptr);
@@ -605,7 +659,7 @@ void worker(void *,wait_result_t) {
             native_bluetooth_stats[5]=bt.geni.stats.interrupts;native_bluetooth_stats[6]=stats.timeouts;native_bluetooth_stats[7]=stats.clock_sleeps;
             native_bluetooth_stats[8]=bt.domain.slot;native_bluetooth_stats[9]=bt.domain.bank;
             native_bluetooth_stats[20]=(unsigned)bt.powered|((unsigned)bt.gated<<1)|((unsigned)bt.clocked<<2);
-            native_bluetooth_stats[21]=uke_wcn_power_owners();
+            cacheStats(stats);
             for(unsigned i=0;i<4;i++)native_bluetooth_stats[22+i]=bt.geni.fault_irq[i];
             native_bluetooth_stats[26]=stats.malformed;native_bluetooth_stats[27]=stats.unmatched_events;
             native_bluetooth_stats[28]=bt.geni.stats.rx_dma;native_bluetooth_stats[29]=bt.geni.stats.tx_dma;
@@ -650,18 +704,29 @@ void processWatch(void *,wait_result_t) {
         IOSleep(2000);
     }
 }
+static unsigned bluetoothMode() {
+    unsigned mode=0;
+    // An explicit short option takes precedence, including bt=0.
+    if(!PE_parse_boot_argn("bt",&mode,sizeof(mode))) {
+        unsigned enabled=0;
+        if(PE_parse_boot_argn("bluetooth",&enabled,sizeof(enabled)) && enabled==1)mode=2;
+    }
+    return mode==1 || mode==2 ? mode : 0;
+}
 extern "C" void uke_bluetooth_probe(void) {
-    unsigned enabled=0;
-    if(!PE_parse_boot_argn("bluetooth",&enabled,sizeof(enabled)) || !enabled)return;
+    const unsigned mode=bluetoothMode();
+    if(!mode)return;
     uint32_t expected=0;if(!__atomic_compare_exchange_n(&bt.started,&expected,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;
-    native_bluetooth_stats[0]=1;
-    if(!address()){native_bluetooth_stats[0]=3;native_bluetooth_stats[1]=(uint64_t)(int64_t)-ENOENT;return;}
+    bt.transport=mode==2;
+    btCache(native_bt_diag.mode,mode);
+    recordState(1,0);
+    if(!address()){recordState(3,-ENOENT);return;}
     PE_parse_boot_argn("log-bluetooth",&bt.log,sizeof(bt.log));
     if(bt.log>=2)native_bluetooth_boot_text=static_cast<char *>(IOMallocData(8192));
     thread_t thread=nullptr;
     if(kernel_thread_start(worker,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);
-    else native_bluetooth_stats[0]=3;
-    if(bt.log>=2 && kernel_thread_start(processWatch,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);
+    else recordState(3,-EIO);
+    if(bt.transport && bt.log>=2 && kernel_thread_start(processWatch,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);
 }
 extern "C" void sheng_bluetooth_probe(void) { uke_bluetooth_probe(); }
 extern "C" size_t sheng_bluetooth_hci_dump(char *out, size_t capacity, uint64_t *cursor) {

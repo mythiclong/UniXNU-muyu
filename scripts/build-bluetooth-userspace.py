@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage signed Bluetooth services and pinned WCN6750 firmware for the Data addon."""
+"""Stage signed Bluetooth services and pinned board firmware for the Data addon."""
 import argparse
 import hashlib
 import json
@@ -13,6 +13,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('output', type=Path)
 parser.add_argument('target', choices=('ios27', 'macos27'))
 parser.add_argument('--os-root', type=Path, required=True)
+parser.add_argument('--device', choices=('uke', 'muyu'), default='uke')
 parser.add_argument('--component', type=Path, help='resolved QcaBluetooth checkout')
 parser.add_argument('--firmware-source', type=Path, default=root / '.cache/firmware/qca')
 parser.add_argument('--btfm', type=Path, default=None, help='optional BTFM.bin image')
@@ -38,7 +39,7 @@ userland = out / 'userland'
 subprocess.run([sys.executable, component / 'tools/build-userland.py', userland,
                 '--bluetoothd', args.os_root / 'usr/sbin/bluetoothd', '--os', args.target], check=True)
 
-stage_cmd = [sys.executable, root / 'scripts/stage-bluetooth-firmware.py', out,
+stage_cmd = [sys.executable, root / 'scripts/stage-bluetooth-firmware.py', out, '--device', args.device,
              '--source', args.firmware_source, '--fetch']
 if args.btfm:
     stage_cmd += ['--btfm', args.btfm]

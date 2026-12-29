@@ -13,10 +13,10 @@
 
     bluetooth {
         device_type = "bluetooth";
-        compatible = "qcom,wcn6750-bt";
+        compatible = "qcom,wcn7850-bt";
         unixnu,adt-name = "bluetooth";
         transport-encoding = <1>;
-        transport-speed = <3000000>;
+        transport-speed = <3200000>;
         status = "okay";
     };
 
