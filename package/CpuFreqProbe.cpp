@@ -47,7 +47,7 @@ extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import)
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));
 void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) __attribute__((weak_import));
-/* Live CPU/L3/AMP scheduler telemetry exported to UkeDpu9Sysctl.c (kern.unixnu_cpu_sched):
+/* Legacy CPU/L3 scheduler telemetry, published under gLock:
  * [0..2]=voteMHz[0..2] [3]=l3MHz [4]=l3MaxMHz [5]=memTier [6]=recMask [7]=recChanges */
 volatile uint32_t native_cpufreq_sched_ext[8] = {};
 __attribute__((weak)) bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
@@ -92,6 +92,8 @@ uint32_t gCapKHz;
 IOLock *gLock;
 
 uint32_t rd32(uintptr_t base, uint32_t reg) {return *reinterpret_cast<volatile uint32_t *>(base + reg);}
+// EPSS DOMAIN_STATE[7:0] reports an XO multiplier. PERF_STATE is a request index.
+uint32_t domainStateKHz(uintptr_t base) {return (rd32(base, kRegDomainState) & 0xff) * kXoKHz;}
 void wr32(uintptr_t base, uint32_t reg, uint32_t value) {
     *reinterpret_cast<volatile uint32_t *>(base + reg) = value;
 #if defined(__aarch64__)
@@ -134,7 +136,7 @@ void voteDomain(unsigned d) {
     uint32_t khz = 0;
     int level = pickLevel(w.va, true, &khz, nullptr);
     if (level < 0) return;
-    w.preKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
+    w.preKHz = domainStateKHz(w.va);
     wr32(w.va, kRegPerfState, (uint32_t)level);
     if (rd32(w.va, kRegDcvsCtrl) & 1)
         for (unsigned c = 1; c < kDomainCpus[d]; ++c) wr32(w.va, kRegPerfState + c * 4, (uint32_t)level);
@@ -195,7 +197,7 @@ void refreshRow() {
     for (unsigned d = 0; d < 3 && n < cap; ++d) {
         Window &w = gDomain[d];
         if (!w.va) {n += (unsigned)snprintf(out + n, cap - n, " d%u:nomap", d); continue;}
-        uint32_t enable = rd32(w.va, kRegEnable) & 1, state = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz / 1000;
+        uint32_t enable = rd32(w.va, kRegEnable) & 1, state = domainStateKHz(w.va) / 1000;
         if (w.voted >= 0)
             n += (unsigned)snprintf(out + n, cap - n, " d%u:e%u c%u v%d@%u pre%u", d, enable, state, w.voted, w.votedKHz / 1000,
                                     w.preKHz / 1000);
@@ -342,7 +344,7 @@ void snapshotDomain(unsigned d, bool enabled, bool ready, uint32_t busyPm) {
     s.boostActive = enabled && gLevels[d].hasBoost && w.voted >= 0 && w.voted == gLevels[d].boostIndex;
     s.busyPm = busyPm;
     if (!enabled) return;
-    s.stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
+    s.stateKHz = domainStateKHz(w.va);
     s.voteValid = w.voted >= 0;
     if (s.voteValid) s.voteKHz = w.votedKHz;
 }
@@ -694,6 +696,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t fullVote[3] = {}, fullState[3] = {};   // sums of MHz over the windows counted in full
     uint32_t memTier = 0;
     uint64_t memDownNs = 0;
+    uint32_t curRecMask = 0xffu, recChanges = 0;
     bool fastPoll = false;
     for (;;) {
         IOSleep(fastPoll ? 4 : 8);
@@ -755,14 +758,14 @@ void governorThread(void *, wait_result_t) {
             if (!ready[d]) {
                 buildLevels(d);
                 if (!l.count) {snapshotDomain(d, true, false, (uint32_t)busy[d]); continue;}
-                w.preKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
+                w.preKHz = domainStateKHz(w.va);
                 cur[d] = l.count - 1;
                 setLevel(d, cur[d]);
                 ready[d] = true;
             }
             const unsigned nonTurboMax = l.count - 1;
             const uint32_t curKHz = levelKHz(l, cur[d]);
-            const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
+            const uint32_t stateKHz = domainStateKHz(w.va);
             unsigned want = nonTurboMax;
             if (busy[d] < 750) {
                 const uint64_t need = (uint64_t)curKHz * busy[d] * 150 / 100000;
@@ -858,14 +861,21 @@ void governorThread(void *, wait_result_t) {
         }
         snapshotL3();
         snapshotMemBcm();
+        // Report the governor mask in force during this interval, before the next parking decision.
+        native_cpufreq_sched_ext[0] = rec.vote_mhz[0];
+        native_cpufreq_sched_ext[1] = rec.vote_mhz[1];
+        native_cpufreq_sched_ext[2] = rec.vote_mhz[2];
+        native_cpufreq_sched_ext[3] = gL3.votedKHz / 1000;
+        native_cpufreq_sched_ext[4] = gL3Levels.count ? (gL3Levels.khz[gL3Levels.count - 1] / 1000) : 0u;
+        native_cpufreq_sched_ext[5] = gMemBcm.tier;
+        native_cpufreq_sched_ext[6] = curRecMask;
+        native_cpufreq_sched_ext[7] = recChanges;
         IOLockUnlock(gLock);
         /* Dynamic big.LITTLE recommended cores mask (sched_perfcontrol_update_recommended_cores):
          * 0xff = all 8 cores (3xA520 + 4xA720 + 1xX4); 0x7f = park X4 when deeply idle;
          * 0x07 = E-cores only when panel is off and quiet. Disable via cpufreq-park=0. */
         {
             static unsigned parkEnabled = 2u;
-            static uint32_t curRecMask = 0xffu;
-            static uint32_t recChanges = 0u;
             static uint64_t parkQuietNs = 0u;
             if (parkEnabled == 2u) {
                 parkEnabled = 1u;
@@ -893,14 +903,6 @@ void governorThread(void *, wait_result_t) {
                     ++recChanges;
                 }
             }
-            native_cpufreq_sched_ext[0] = rec.vote_mhz[0];
-            native_cpufreq_sched_ext[1] = rec.vote_mhz[1];
-            native_cpufreq_sched_ext[2] = rec.vote_mhz[2];
-            native_cpufreq_sched_ext[3] = gL3.votedKHz / 1000;
-            native_cpufreq_sched_ext[4] = gL3Levels.count ? (gL3Levels.khz[gL3Levels.count - 1] / 1000) : 0u;
-            native_cpufreq_sched_ext[5] = gMemBcm.tier;
-            native_cpufreq_sched_ext[6] = curRecMask;
-            native_cpufreq_sched_ext[7] = recChanges;
         }
         fastPoll = framing || boost || busy[1] >= 350 || busy[2] >= 350;
         if (gMemBcm.ready) {
@@ -955,11 +957,31 @@ extern "C" unsigned sheng_cpufreq_snapshot(uint32_t state_mhz[3], uint32_t vote_
         if (!window.va || !(rd32(window.va, kRegEnable) & 1))
             continue;
         valid |= 1u << d;
-        state_mhz[d] = (rd32(window.va, kRegDomainState) & 0xff) * kXoKHz / 1000;
+        state_mhz[d] = domainStateKHz(window.va) / 1000;
         vote_mhz[d] = window.votedKHz / 1000;
     }
     IOLockUnlock(gLock);
     return valid;
+}
+
+extern "C" int sheng_cpufreq_sched_text(char *out, size_t capacity) {
+    IOLock *lock = __atomic_load_n(&gSnapshotLock, __ATOMIC_ACQUIRE);
+    if (!lock || !out || !capacity) return 0;
+    IOLockLock(lock);
+    const CpuSnapshot s = gSnapshot;
+    const uint32_t l3Max = native_cpufreq_sched_ext[4];
+    const uint32_t recMask = native_cpufreq_sched_ext[6], recChanges = native_cpufreq_sched_ext[7];
+    IOLockUnlock(lock);
+    const uint32_t *c = s.cpuBusyPm;
+    return snprintf(out, capacity,
+        "d0=%uMHz d1=%uMHz d2=%uMHz l3=%u/%uMHz mem_tier=%u rec_mask=0x%02x rec_chg=%u"
+        " hw0=%uMHz hw1=%uMHz hw2=%uMHz seq=%llu dt_us=%llu busy_valid=%u"
+        " c0=%u%% c1=%u%% c2=%u%% c3=%u%% c4=%u%% c5=%u%% c6=%u%% c7=%u%%",
+        s.domain[0].voteKHz / 1000, s.domain[1].voteKHz / 1000, s.domain[2].voteKHz / 1000,
+        s.l3.voteKHz / 1000, l3Max, s.memBcm.tier, recMask, recChanges,
+        s.domain[0].stateKHz / 1000, s.domain[1].stateKHz / 1000, s.domain[2].stateKHz / 1000,
+        (unsigned long long)s.sequence, (unsigned long long)(s.intervalNs / 1000), s.busyValid,
+        c[0] / 10, c[1] / 10, c[2] / 10, c[3] / 10, c[4] / 10, c[5] / 10, c[6] / 10, c[7] / 10);
 }
 
 extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {

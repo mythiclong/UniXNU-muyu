@@ -28,7 +28,7 @@ extern volatile uint32_t native_adreno_table_switches[8] __attribute__((weak_imp
 extern volatile uint64_t native_adreno_vm_drain[3] __attribute__((weak_import));
 extern volatile uint64_t native_gpu_vm_wait[3];
 extern volatile uint64_t native_adreno_submit_us[8] __attribute__((weak_import));
-extern volatile uint32_t native_cpufreq_sched_ext[8];
+extern int sheng_cpufreq_sched_text(char *out, size_t capacity);
 extern bool native_dpu_ubwc_ready(void);
 
 extern volatile uint32_t native_wifi_stats[29] __attribute__((weak_import));
@@ -204,21 +204,17 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_dcvs,
 
 static int uke_cpu_sched_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-    char buf[256];
-    const int n = snprintf(buf, sizeof(buf),
-        "d0=%uMHz d1=%uMHz d2=%uMHz l3=%u/%uMHz mem_tier=%u rec_mask=0x%02x rec_chg=%u",
-        native_cpufreq_sched_ext[0], native_cpufreq_sched_ext[1], native_cpufreq_sched_ext[2],
-        native_cpufreq_sched_ext[3], native_cpufreq_sched_ext[4],
-        native_cpufreq_sched_ext[5], native_cpufreq_sched_ext[6], native_cpufreq_sched_ext[7]);
+    char buf[384];
+    const int n = sheng_cpufreq_sched_text(buf, sizeof(buf));
     if (n <= 0) return ENOTSUP;
-    const size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
-    return SYSCTL_OUT(req, buf, len + 1);
+    if ((size_t)n >= sizeof(buf)) return EOVERFLOW;
+    return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
 
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpu_sched,
             CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, uke_cpu_sched_sysctl, "A",
-            "SM7675 big.LITTLE AMP scheduler, dynamic L3 and memory BCM live diagnostics");
+            "CPU votes, EPSS domain state, per-CPU busy percentages and governor recommendations");
 
 static int uke_wifi_diag_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)

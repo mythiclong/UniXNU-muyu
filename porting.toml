@@ -67,7 +67,8 @@ inputs = ["Eight Kryo cores at affinity 0..7 (SM7675 cliffs).",
 configuration = ["dts/uke.dts: eight arm,cortex-a720 nodes, timebase 19200000, psci method smc.",
   "Kernel arguments sheng-smp=1 armcpu-spi-ipi=1 armcpu-diagnostics=1."]
 procedure = ["Build the kernel with uke-gpu-userland_defconfig and boot with the SMP arguments."]
-findings = ["muyu: one thermal snapshot feeds the three domain caps on each governor pass. Turbo admission remains separate; no throughput or thermal improvement has been measured.",
+findings = ["On muyu before idle placement changes, the operator reported kern.sched=clutch, machdep.timebase_traps=17939217 and a 1.70 s Perl 5M integer loop with governor requests d0/d1/d2=2016/1401/787 MHz. CPU residency and hardware clocks were unmeasured. The edge-prime-cpu=7 versus 0 comparison is pending.",
+  "muyu: one thermal snapshot feeds the three domain caps on each governor pass. Turbo admission remains separate; no throughput or thermal improvement has been measured.",
   "Single-CPU runs are stable past t=877s; SMP died around t=117s in early runs (SMP/IPI or UFS concurrency), mitigated by the SPI-IPI path and watchdog policy."]
 completion = ["All eight cores enter the scheduler and the system stays up under load."]
 limits = ["Long-run SMP stability under UFS load is still being watched."]
