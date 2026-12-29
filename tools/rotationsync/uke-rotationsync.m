@@ -3,6 +3,7 @@
 #import <IOKit/IOKitLib.h>
 #import <dlfcn.h>
 #import <objc/message.h>
+#import <stdint.h>
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
@@ -43,6 +44,8 @@ static uint32_t get_display_rotation(void) {
     return 0;
 }
 
+static void sync_touch_only(void);
+
 static int set_display_rotation(uint32_t deg) {
     static void *mp = NULL;
     if (!mp) mp = dlopen("/System/Library/PrivateFrameworks/MonitorPanel.framework/MonitorPanel", RTLD_LAZY);
@@ -58,7 +61,9 @@ static int set_display_rotation(uint32_t deg) {
         if (!disp) return -4;
         ((void (*)(id, SEL, int))objc_msgSend)(disp, sel_registerName("setOrientation:"), (int)deg);
     }
-    set_touch_rotation(deg);
+    /* The display may change asynchronously. Sync the observed angle and let
+     * the next callback or timer retry a failed touch write. */
+    sync_touch_only();
     return 0;
 }
 
@@ -105,12 +110,13 @@ static int orient_to_deg(uint32_t ori) {
 static int g_pending_deg = -1;
 static CFAbsoluteTime g_pending_since = 0;
 static CFAbsoluteTime g_last_change = 0;
-static uint32_t g_last_synced_rot = 999;
+static uint32_t g_last_synced_rot = UINT32_MAX;
 
 static void sync_touch_only(void) {
     uint32_t rot = get_display_rotation();
     if (rot != g_last_synced_rot) {
-        if (set_touch_rotation(rot) == 0) g_last_synced_rot = rot;
+        /* A reversal after a failed write must also retry the previous angle. */
+        g_last_synced_rot = set_touch_rotation(rot) == 0 ? rot : UINT32_MAX;
     }
 }
 
@@ -145,7 +151,6 @@ static void on_timer(CFRunLoopTimerRef timer, void *info) {
     if (now - g_pending_since >= 0.10 && now - g_last_change >= 0.6) {
         if (set_display_rotation((uint32_t)want) == 0) {
             g_last_change = now;
-            g_last_synced_rot = (uint32_t)want;
             g_pending_deg = -1;
         }
     }
