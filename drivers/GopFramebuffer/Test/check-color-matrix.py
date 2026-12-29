@@ -17,7 +17,7 @@ if macos_guard not in text:
 
 remap_anchor = '    uint32_t colorRemapMode=0;'
 hwcolor_anchor = '    int8_t hwColorCached=-1;'
-end_anchor = '\n#endif\n#define LEAF('
+end_anchor = '    int32_t lastSwapBrightnessFixed='
 for marker in (remap_anchor, hwcolor_anchor, end_anchor):
     if marker not in text:
         raise SystemExit(f'FAIL: NativeLegacyDisplay.cpp missing expected anchor: {marker!r}')

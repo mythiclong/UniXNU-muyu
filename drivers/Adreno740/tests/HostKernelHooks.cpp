@@ -9,6 +9,25 @@ __attribute__((weak)) bool NativeAdrenoPagesUncached(const NativeAdrenoPhysicalS
 extern "C" __attribute__((weak)) unsigned native_pmap_user_mappings(ppnum_t,void **,uint64_t *,char *) {return 0;}
 extern "C" {__attribute__((weak)) volatile uint32_t native_gpu_dcvs[15]{};}
 extern "C" __attribute__((weak)) int proc_selfpid() {return 1;}
+extern "C" __attribute__((weak)) void sheng_gpu_note_compositor_submit() {}
+__attribute__((weak)) size_t NativeAdrenoCpuPageBytes() {return 4096;}
+__attribute__((weak)) IOReturn NativeAdrenoQueryCpuPages(NativeAdrenoCpuState *out)
+{
+    if(!out)return kIOReturnBadArgument;
+    *out={};return kIOReturnSuccess;
+}
+__attribute__((weak)) IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,
+    size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
+{
+    for(size_t i=0;i<count;++i) {
+        const auto &s=spans[i];
+        const size_t first=std::max<size_t>(offset,s.offset),end=std::min<size_t>(offset+bytes,s.offset+s.bytes);
+        if(first>=end)continue;
+        const IOReturn status=NativeAdrenoMaintainPhysicalPages(s.physical+(first-s.offset),end-first,op);
+        if(status)return status;
+    }
+    return kIOReturnSuccess;
+}
 extern "C" __attribute__((weak)) uint64_t native_adreno_now_us() {return 0;}
 
 extern "C" __attribute__((weak)) void native_gpu_trace_record(uint32_t,uint32_t,const uint64_t *,uint32_t) {}

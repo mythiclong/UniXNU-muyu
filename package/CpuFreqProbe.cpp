@@ -40,7 +40,8 @@ volatile uint32_t native_cpufreq_ramp[9];
 struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], busy_pm[3]; uint16_t flags; uint32_t reserved;};
 struct native_cpufreq_rec *native_cpufreq_ring;
 volatile uint32_t native_cpufreq_count;
-extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
+// The driver counts regular, manifest and variable-size manifest submits (5/19/21).
+uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
@@ -682,13 +683,9 @@ void governorThread(void *, wait_result_t) {
         return count;
     };
     uint32_t hidCount = hidActivity();
-    auto gpuSubmitCount = [&]() -> uint32_t {
-        if (!&native_adreno_method_stats) return 0;
-        return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0];
-    };
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
-    uint32_t submits = gpuSubmitCount();
+    uint32_t submits = native_adreno_submit_count ? native_adreno_submit_count() : 0;
     uint64_t lastSubmitNs = 0;
     bool haveSubmit = false;
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
@@ -709,8 +706,8 @@ void governorThread(void *, wait_result_t) {
             if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
             boostEnd = t + boostAbs;
         }
-        if (frameAbs && &native_adreno_method_stats) {
-            const uint32_t now = gpuSubmitCount();
+        if (frameAbs && native_adreno_submit_count) {
+            const uint32_t now = native_adreno_submit_count();
             if (now != submits) {
                 uint64_t nowNs = 0;
                 absolutetime_to_nanoseconds(t, &nowNs);

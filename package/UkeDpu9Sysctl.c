@@ -14,11 +14,20 @@
 extern volatile int32_t native_dpu9_ubwc_mode;
 extern volatile int32_t native_dpu9_stats[8];
 extern volatile uint32_t native_dpu9_ubwc_diag[10];
+extern volatile uint32_t native_adreno_ubwc_requests[4] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_direct[14];
 extern volatile uint64_t native_legacy_e1_stats[16];
+extern volatile uint64_t native_legacy_fence_hist[8];
+extern int native_adreno_ring_report(char *,size_t) __attribute__((weak_import));
 extern volatile uint64_t native_adreno_fence_wake[8] __attribute__((weak_import));
 extern unsigned native_legacy_prepare_report(char *out, unsigned cap);
 extern volatile int32_t native_gpu_dcvs_ext[8];
+extern volatile uint32_t native_gpu_display_dcvs[4], native_gpu_perf_vote[2], native_gpu_dcvs[15];
+extern volatile uint32_t native_adreno_cp_aperture[4] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_table_switches[8] __attribute__((weak_import));
+extern volatile uint64_t native_adreno_vm_drain[3] __attribute__((weak_import));
+extern volatile uint64_t native_gpu_vm_wait[3];
+extern volatile uint64_t native_adreno_submit_us[8] __attribute__((weak_import));
 extern volatile uint32_t native_cpufreq_sched_ext[8];
 extern bool native_dpu_ubwc_ready(void);
 
@@ -65,9 +74,11 @@ SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_scanout,
 
 static int uke_dpu9_ubwc_diag_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-    char buf[256];
+    char buf[384];
+    const volatile uint32_t *requests = native_adreno_ubwc_requests;
     const int n = snprintf(buf, sizeof(buf),
-        "reg=%d ready=%u mode=%d dec=0x%08x mdss144=0x%08x ctrl2=0x%08x pred=0x%08x hbb=%u flips=%u errs=%u errmask=0x%x entries=%u",
+        "reg=%d ready=%u mode=%d dec=0x%08x mdss144=0x%08x ctrl2=0x%08x pred=0x%08x hbb=%u flips=%u errs=%u errmask=0x%x entries=%u"
+        " dpuq=%u ubw4_req=%u companion_req=%u stored=%u",
         (int)native_dpu9_stats[0],
         native_dpu_ubwc_ready() ? 1u : 0u,
         (int)__atomic_load_n(&native_dpu9_ubwc_mode, __ATOMIC_ACQUIRE),
@@ -79,7 +90,8 @@ static int uke_dpu9_ubwc_diag_sysctl SYSCTL_HANDLER_ARGS {
         native_dpu9_ubwc_diag[5],
         native_dpu9_ubwc_diag[6],
         native_dpu9_ubwc_diag[7],
-        native_dpu9_ubwc_diag[8]);
+        native_dpu9_ubwc_diag[8], requests ? requests[0] : 0, requests ? requests[1] : 0,
+        requests ? requests[2] : 0, requests ? requests[3] : 0);
     if (n <= 0) return ENOTSUP;
     const size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
     return SYSCTL_OUT(req, buf, len + 1);
@@ -92,7 +104,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_dpu9_ubwc_diag,
 
 static int uke_display_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-    char buf[1024];
+    char buf[1280];
     const int prefix = snprintf(buf, sizeof(buf),
         "presents=%u latches=%u ubwc=%u map_fail=%u fallback=%u latch_50ms=%u fence_wait=%u fence_8ms=%u "
         "fence_irq=%llu watch_wake=%llu watch_timeout=%llu fence_us=%u fence_max_us=%u latch_us=%u latch_max_us=%u "
@@ -117,9 +129,38 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_display,
             NULL, 0, uke_display_sysctl, "A",
             "DPU9 presentation, producer waits, software vsync and scanout path counters");
 
+static int uke_gpu_ring_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    char buf[1536];
+    if (!native_adreno_ring_report) return ENOTSUP;
+    const int n = native_adreno_ring_report(buf, sizeof(buf));
+    if (!n) return ENOTSUP;
+    if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
+    // Snapshot each bin once. Nearest rank ceil(0.95 * count), since boot.
+    unsigned long long h[8], samples = 0;
+    const char *const bucket[] = {"lt2", "lt4", "lt8", "lt12", "lt16", "lt32", "lt64", "ge64"};
+    for (unsigned i = 0; i < 8; ++i) {
+        h[i] = native_legacy_fence_hist[i];
+        samples += h[i];
+    }
+    unsigned long long rank = samples - samples / 20;
+    unsigned p = 0;
+    while (p < 7 && rank > h[p]) rank -= h[p++];
+    const int extra = snprintf(buf + n, sizeof(buf) - n,
+        " fence_p95_bucket=%s fence_hist_ms=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
+        samples ? bucket[p] : "na", h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    if (extra < 0 || (size_t)extra >= sizeof(buf) - n) return EOVERFLOW;
+    return SYSCTL_OUT(req, buf, (size_t)n + extra + 1);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_ring,
+            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, uke_gpu_ring_sysctl, "A",
+            "Muyu CP execution, admission and display fence waits");
+
 static int uke_gpu_dcvs_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-    char buf[256];
+    char buf[768];
     const int32_t mc = native_gpu_dcvs_ext[5];
     const int n = (mc == (-2147483647 - 1))
         ? snprintf(buf, sizeof(buf),
@@ -131,9 +172,29 @@ static int uke_gpu_dcvs_sysctl SYSCTL_HANDLER_ARGS {
             native_gpu_dcvs_ext[0], native_gpu_dcvs_ext[1], native_gpu_dcvs_ext[2],
             native_gpu_dcvs_ext[3], native_gpu_dcvs_ext[4], mc / 1000, (mc < 0 ? -mc : mc) % 1000 / 100,
             native_gpu_dcvs_ext[6], native_gpu_dcvs_ext[7]);
-    if (n <= 0) return ENOTSUP;
-    const size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
-    return SYSCTL_OUT(req, buf, len + 1);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
+    const int extra = snprintf(buf + n, sizeof(buf) - n,
+        " bw_idx=%u vote_fail=%u wait_top=%u pending_samples=%u pending_top=%u paired_ramps=%u"
+        " ttbr=%u vm_drains=%llu vm_drain_us=%llu vm_drain_8ms=%llu submits=%llu submit_us=%llu publish_us=%llu"
+        " vm_blocks=%llu vm_rechecks=%llu vm_block_us=%llu"
+        " cp_ap=%u/%d cp_check=0x%x cp_switches=%u",
+        native_gpu_perf_vote[1], native_gpu_dcvs[3], native_gpu_display_dcvs[0], native_gpu_display_dcvs[1],
+        native_gpu_display_dcvs[2], native_gpu_display_dcvs[3],
+        native_adreno_cp_aperture ? native_adreno_cp_aperture[3] : 0,
+        (unsigned long long)(native_adreno_vm_drain ? native_adreno_vm_drain[0] : 0),
+        (unsigned long long)(native_adreno_vm_drain ? native_adreno_vm_drain[1] : 0),
+        (unsigned long long)(native_adreno_vm_drain ? native_adreno_vm_drain[2] : 0),
+        (unsigned long long)(native_adreno_submit_us ? native_adreno_submit_us[0] : 0),
+        (unsigned long long)(native_adreno_submit_us ? native_adreno_submit_us[6] : 0),
+        (unsigned long long)(native_adreno_submit_us ? native_adreno_submit_us[3] : 0),
+        (unsigned long long)native_gpu_vm_wait[0], (unsigned long long)native_gpu_vm_wait[1],
+        (unsigned long long)native_gpu_vm_wait[2],
+        native_adreno_cp_aperture ? native_adreno_cp_aperture[0] : 0,
+        native_adreno_cp_aperture ? (int32_t)native_adreno_cp_aperture[1] : INT32_MIN,
+        native_adreno_cp_aperture ? native_adreno_cp_aperture[2] : UINT32_MAX,
+        native_adreno_table_switches ? native_adreno_table_switches[0] : 0);
+    if (extra < 0 || (size_t)extra >= sizeof(buf) - n) return EOVERFLOW;
+    return SYSCTL_OUT(req, buf, (size_t)n + extra + 1);
 }
 
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_dcvs,

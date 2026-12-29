@@ -164,6 +164,8 @@ static uint64_t gPhase1E1Written = 0;
  * [9] flipped_before_global (mode=1), [10] surf_wait_total_us, [11] global_wait_total_us,
  * [12] irq_wakes, [13] timer_fallback_wakes, [14] timeout_pending, [15] timeout_ready. */
 extern "C" { volatile uint64_t native_legacy_e1_stats[16]; }
+// Completed producer waits, in us below 2/4/8/12/16/32/64 ms, then the tail.
+extern "C" { volatile uint64_t native_legacy_fence_hist[8]; }
 /* M4.8 Component B (NativeScanReturn.h): [0] checks, [1] pages handed back to Core Animation, [2] overlaps (hard gate: 0). */
 extern "C" { volatile uint32_t native_legacy_scan_return[3]; }
 /* M4.8 Component D: 7-bin Requested_presentation lag histogram in rounded refresh periods
@@ -943,7 +945,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool autoDfpsEnabled() {
         int8_t c=__atomic_load_n(&autoDfpsEnabledCached,__ATOMIC_ACQUIRE);
         if(c<0) {
-            unsigned v=1;PE_parse_boot_argn("auto-dfps",&v,sizeof(v));
+            // Keep the panel on the advertised fixed cadence, including after idle.
+            unsigned fixed=0;PE_parse_boot_argn("vsync-fixed",&fixed,sizeof(fixed));
+            unsigned v=fixed==1?0:1;PE_parse_boot_argn("auto-dfps",&v,sizeof(v));
             c=(v!=0)?1:0;
             __atomic_store_n(&autoDfpsEnabledCached,c,__ATOMIC_RELEASE);
         }
@@ -1688,6 +1692,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 native_legacy_direct[10]=native_legacy_direct[10]+us;
                 if(us>native_legacy_direct[11])native_legacy_direct[11]=us;
                 if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;
+                constexpr uint32_t bounds[]={2000,4000,8000,12000,16000,32000,64000};
+                unsigned bin=0;
+                while(bin<7 && us>=bounds[bin])++bin;
+                native_legacy_fence_hist[bin]=native_legacy_fence_hist[bin]+1;
             }
             if(e1HaveSurf) {
                 uint16_t f=e1Flags;
@@ -2378,9 +2386,8 @@ public:
 #endif
     // The render server paces its display timer by the minimum refresh interval in IOMFBDisplayRefresh (int-209: no vsync client ever
     // registered, frames came every 16.7 ms), and the generic slot 301 fixes it at 1/60 s. With vsync=<Hz> it reports the panel's
-    // own rate instead; the maximum interval and the step keep the original values. Words in 32.32 seconds, then their mach times.
-    // The original maximum interval is 1/24 s (int-240), which offers the render server a 24 to vsync Hz range. The panel has no
-    // variable refresh, so vsync-fixed=1 reports the maximum interval equal to the minimum: one fixed rate.
+    // own rate. Above 48 Hz offer a range down to 48 Hz unless fixed cadence is requested.
+    // Intervals are 32.32 seconds followed by their Mach times.
     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
         unsigned hz=activeRefreshHz();

@@ -3,6 +3,7 @@
 #define NATIVE_ADRENO_SUBMIT_H
 #include "NativeAdrenoPreempt.h"
 #include "NativeAdrenoRing.h"
+#include "NativeAdrenoTimer.h"
 #include "NativeAdrenoVm.h"
 #include "NativeAdrenoGlobalImportIndex.h"
 #include <string.h>
@@ -82,6 +83,23 @@ struct NativeAdrenoSubmitStats {
     uint32_t submissions,completed,timeouts,poisoned_jobs,hangs,restarts;
     size_t references_held,references_retired,peak_jobs;
 };
+// Single-ring counters. Writers hold the submit lock. Readers take a best-effort
+// snapshot of independent, naturally aligned counters without touching hardware.
+struct NativeAdrenoRingMetrics {
+    struct Work {
+        volatile uint64_t submits=0,publish_us=0,maint_kib=0,timed=0,gpu_us=0,queue_us=0;
+        volatile uint64_t gpu_8ms=0,queue_8ms=0;
+    } ws,client;
+    // Four most recently active connections, keyed by the non-reused queue range.
+    struct Connection {
+        volatile uint32_t id=0,pid=0;
+        volatile uint64_t timed=0,gpu_us=0,queue_us=0;
+        uint64_t last=0;
+    } recent[4];
+    volatile uint64_t depth_max=0,ws_behind_client=0,unstamped=0;
+    volatile uint64_t throttled=0,throttle_us=0,expired=0;
+    volatile unsigned limit=0;
+};
 /* Kernel-side execbuf: turns validated indirect buffers into one ring
  * submission and owns a device reference per distinct buffer until the
  * timestamp fence is actually observed. This is not a userspace ABI and not a
@@ -118,6 +136,7 @@ private:
         NativeAdrenoVm *vm=nullptr;   /* the GPU address space (process page table) the job's buffers belong to */
         uint32_t context=0;           /* the ring context it ran in (NativeAdrenoRing::useContext) */
         uint64_t submit_us=0;         /* the clock when the write pointer moved (0: no clock), and the GPU level then (native_gpu_dcvs) */
+        uint64_t issue_ticks=0;       /* CP always-on counter just before submitFramed */
         uint32_t level=0;
         int32_t owner=0;              /* the process that submitted it (nextOwner) */
         size_t word_count=0;          /* its ring words (the IB packets), kept to replay it after a GPU restart */
@@ -129,7 +148,7 @@ private:
         uint8_t replays=0;            /* how many GPU restarts replayed it */
         uint64_t replay_us=0;         /* when it was last given to the ring again (0: never) */
         uint32_t ib_bytes=0;          /* the bytes of its IBs (UINT32_MAX at most) */
-        bool is_ws=false;             /* OBS-3: render-server client (stats_slot_ == 0) */
+        bool is_ws=false;             /* render-server connection, including secondary opens */
         NativeAdrenoSubmitManifest manifest{}; /* OBS-3 shadow snapshot for completion audit */
         enum : uint8_t {JobWriteMax=16};
         NativeAdrenoWriteTarget writes[JobWriteMax]{};
@@ -153,9 +172,13 @@ private:
     /* Page table switching between processes: mode 0 none (one table for everything), 1 the CPU writes TTBR0 while the GPU is idle,
      * 2 the CP switches in the ring (CP_SMMU_TABLE_UPDATE). table_vm_ is the VM whose table the GPU runs after the queued work. */
     unsigned table_mode_=0;
+    const NativeAdrenoTimer *issue_timer_=nullptr;
+    NativeAdrenoRingMetrics metrics_{};
+    unsigned pendingDepth(unsigned *clients) const;
     NativeAdrenoVm *table_vm_=nullptr;
     void *table_cookie_=nullptr;
     IOReturn (*write_table_)(void *,uint64_t ttbr0)=nullptr;
+    int (*vm_drain_idle_)(void *)=nullptr;
     IOReturn useVm(NativeAdrenoVm *,const NativeAdrenoRingClock *,unsigned index=0);
     NativeAdrenoRing *ring_=nullptr;
     /* Ring 0 serves requested high priorities; ring 1 serves normal and low work in mode 2.
@@ -293,6 +316,9 @@ public:
     bool isFenceRetiring(uint32_t fence) const {return hasRetiringFenceAtOrBefore(fence);}
     bool hasAnyRetiring() const;
     void setDeferSubmitAcquire(bool on) {defer_submit_acquire_=on;}
+    /* Optional board pause for single-ring CPU table changes. The submit lock stays
+     * held, so wake directly from the IRQ and always bound the sleep. */
+    void setVmDrainIdle(int (*idle)(void *)) {vm_drain_idle_=idle;}
     /* The switch counters, the ring the CP runs, whether a switch is in flight and the control register as the hardware holds it. */
     /* A word of ring `index`'s preemption record as the CPU sees it now (the CP saves the read pointer, info and errno there). */
     uint32_t recordWord(unsigned index,uint32_t byte_offset) const
@@ -330,8 +356,13 @@ public:
     /* Turns on table switching (mode 1 or 2, see table_mode_); write installs a TTBR0 from the CPU (used by mode 1 and to leave a
      * table that is about to be freed). Only with no job outstanding. */
     IOReturn setTableSwitching(unsigned mode,IOReturn (*write)(void *,uint64_t),void *cookie);
+    /* Publication only. A timed-out probe may still own the ring and its private VM. */
+    void abandonCpProbe();
     unsigned preemptionMode() const {return preempt_setup_.mode;}
     unsigned tableMode() const {return table_mode_;}
+    void configureInteractiveRing(unsigned limit,const NativeAdrenoTimer *timer);
+    bool clientAtLimit() const;
+    NativeAdrenoRingMetrics &ringMetrics() {return metrics_;}
     /* Before a VM is freed: waits for every job, and when the GPU's table is that VM's, installs the default table from the CPU. */
     IOReturn forgetVm(NativeAdrenoVm *,const NativeAdrenoRingClock *,uint32_t timeout_us);
     NativeAdrenoVm *defaultVm() const {return vm_;}

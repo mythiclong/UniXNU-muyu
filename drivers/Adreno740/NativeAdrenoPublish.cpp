@@ -272,8 +272,8 @@ struct NativeAdrenoAskerRecord native_adreno_metal_askers[12];
  * (adreno_private_vm_size: BIT(ias) - ADRENO_VM_START). A kernel connection (the board's self-test) maps where it likes. */
 static uint64_t clientWindowBytes(uint32_t input_bits)
 {return input_bits>32 && input_bits<=48?(UINT64_C(1)<<input_bits)-GpuClientVaStart:0;}
-/* The board's qcom_scm_set_gpu_smmu_aperture result ([0] availability, [1] the call's x0: 0 is success); [2] the CP switch check's
- * status, [3] the table mode in use. */
+/* The board's qcom_scm_set_gpu_smmu_aperture result ([0] confirmed availability, [1] MP x0 or INFO x0 if unavailable).
+ * [2] CP switch status (UINT32_MAX when skipped), [3] active mode. */
 extern "C" {volatile uint32_t native_adreno_cp_aperture[4];
 /* The CP switch check: the bank's image (NativeAdrenoGpuContext::observeContext) before the switch [0..7] and after it [8..15], and the
  * kit status of each [16], [17]; a fault the switch left latched: FAR lo, hi, FSYNR0 [18..20] and the status after clearing it [21]. */
@@ -284,10 +284,13 @@ volatile uint32_t native_adreno_recover_log[8][12];volatile uint32_t native_adre
 /* checkCpSwitch's step results: createVm, probeBuffer, submit, waitAll, readTtbr0 (each 0 when it passed, ffffffff when not reached). */
 volatile uint32_t native_adreno_cp_check[6]={0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu};}
 /* Table switching (NativeAdrenoSubmit): 2 the CP switches in the ring (the default once the board opened the CP's SMMU aperture), 1 the
- * CPU writes TTBR0 with the GPU idle. gpu-ttbr=1 or 2 forces one. */
+ * CPU writes TTBR0 with the GPU idle. gpu-ttbr=1 opts out. Even the mode-2 probe issues a real table packet,
+ * so a boot argument must never bypass the board's secure aperture prerequisite. */
 static unsigned tableMode()
 {
-    unsigned mode=native_adreno_cp_aperture[0] && !(native_adreno_cp_aperture[0]>>31) && !native_adreno_cp_aperture[1]?2:1;
+    const uint32_t available=native_adreno_cp_aperture[0];
+    if(available!=1 || native_adreno_cp_aperture[1])return 1;
+    unsigned mode=2;
     PE_parse_boot_argn("gpu-ttbr",&mode,sizeof mode);
     return mode==2?2:1;
 }
@@ -306,6 +309,7 @@ void shiftName(char names[3][17]) {
     memcpy(names[1], names[0], 17);
     proc_selfname(names[0], 17);
 }
+struct Admission {Admission *next=nullptr;};
 struct Published {
     bool published=false;
     NativeAdrenoVm *vm=nullptr;
@@ -339,6 +343,8 @@ struct Published {
     bool scanout_boost=false;
     bool exact_scanout=false;
     unsigned scanout_clients=0;
+    unsigned render_servers=0;
+    Admission *head=nullptr,*tail=nullptr;
     IOLock *scanout_claim_lock=nullptr;
     uint32_t fault_epoch=0;
 } g;
@@ -453,6 +459,7 @@ void fencePass(bool periodic)
     }
     publishSharedStatus();
     woken+=wakeReadyWaitersLocked();
+    if(g.head)IOLockWakeup(g.lock,g.head,false);
     const NativeAdrenoPreemptStats after=g.submit->preemptStats();
     native_adreno_fence_wake[2]=native_adreno_fence_wake[2]+1;
     native_adreno_fence_wake[periodic?6:3]=native_adreno_fence_wake[periodic?6:3]+woken;
@@ -932,6 +939,7 @@ bool AGXDeviceUserClient::mount(bool kernel)
             preflightBoLimit_=core->boLimit();
             preflightOutputBits_=core->outputBits();
             core->setRenderServer(server);
+            if(server)++g.render_servers;
             core_=core;core=nullptr;space_=space;space=nullptr;row_=row;kernel_=kernel;
             if(server && g.exact_scanout) {
                 scanoutProducer_=true;scanoutTask_=current_task();++g.scanout_clients;++scanoutConnection;
@@ -1026,6 +1034,7 @@ IOReturn AGXDeviceUserClient::clientClose()
         if(!status) {
             __atomic_store_n(&live_,false,__ATOMIC_RELEASE);
             if(kernel_)g.kernel_client=false;
+            if(core_->isRenderServer())--g.render_servers;
             if(scanoutProducer_) {
                 scanoutProducer_=false;--g.scanout_clients;++scanoutConnection;
                 resetScanoutClaims();
@@ -1299,6 +1308,48 @@ extern "C" bool native_adreno_surface_fences(const NativeAdrenoScanoutSurface *k
     IOLockUnlock(g.lock);
     return ok;
 }
+// FIFO of uncommitted application calls, protected by g.lock. The head keeps
+// its turn through scanout and retirement retries. No BOs, VM pointers or
+// fence numbers are reserved while waiting. WindowServer never joins this FIFO.
+static IOReturn awaitAdmission(Admission &entry,const bool &live,uint64_t *lockWait)
+{
+    if(g.tail)g.tail->next=&entry;
+    else g.head=&entry;
+    g.tail=&entry;
+    if(g.head==&entry && !g.submit->clientAtLimit())return kIOReturnSuccess;
+    auto &m=g.submit->ringMetrics();
+    m.throttled=m.throttled+1;
+    const uint64_t start=mach_absolute_time();
+    uint64_t deadline=0;
+    clock_interval_to_deadline(250,NSEC_PER_MSEC,&deadline);
+    IOReturn status=kIOReturnSuccess;
+    do {
+        // Completion wakes the head. A missed IRQ must not strand a caller.
+        uint64_t wake=0;
+        clock_interval_to_deadline(1,NSEC_PER_MSEC,&wake);
+        if(lockWait)lockWait[LockHeld]+=mach_absolute_time()-lockWait[LockSince];
+        IOLockSleepDeadline(g.lock,&entry,wake<deadline?wake:deadline,THREAD_UNINT);
+        if(lockWait)lockWait[LockSince]=mach_absolute_time();
+        if(!live) {status=kIOReturnNotReady;break;}
+        if(g.head==&entry && !g.submit->clientAtLimit())break;
+        if(mach_absolute_time()>=deadline) {
+            m.expired=m.expired+1;
+            status=kIOReturnBusy; // same pre-commit backpressure as a full ring
+            break;
+        }
+    } while(true);
+    m.throttle_us=m.throttle_us+microseconds(start,mach_absolute_time());
+    return status;
+}
+static void leaveAdmission(Admission &entry)
+{
+    Admission *prev=nullptr;
+    for(auto *it=g.head;it!=&entry;it=it->next)prev=it;
+    if(prev)prev->next=entry.next;
+    else g.head=entry.next;
+    if(g.tail==&entry)g.tail=prev;
+    if(!prev && g.head)IOLockWakeup(g.lock,g.head,false);
+}
 static IOReturn dispatchWithScanoutWait(const bool &live,NativeAdrenoUserClient *const &client,uint32_t method,
     const void *input,size_t inputSize,void *output,size_t outputSize,uint64_t *lockWait)
 {
@@ -1492,7 +1543,11 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         if(connection->live_)connection->core_->offerSystemPages(alloc?&pages:nullptr);
         if(connection->live_ && freeing)connection->core_->collectFreedPages(&freed);
         const bool is_submit=(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest || method==NativeAdrenoMethodSubmitManifestFlex);
-        status=dispatchWithScanoutWait(connection->live_,connection->core_,method,input,input_size,output,output_size,lockWait);
+        Admission entry{};
+        const bool gated=is_submit && connection->live_ && !connection->kernel_ && !connection->core_->isRenderServer() &&
+            (g.render_servers || g.head) && g.submit->ringMetrics().limit;
+        const IOReturn admission=gated?awaitAdmission(entry,connection->live_,lockWait):kIOReturnSuccess;
+        status=admission?admission:dispatchWithScanoutWait(connection->live_,connection->core_,method,input,input_size,output,output_size,lockWait);
         if(method==NativeAdrenoMethodWaitFence && status==kIOReturnBusy && g.retire_in_flight && connection->live_) {
             NativeAdrenoAbiWaitFence wf{};
             if(input && input_size==sizeof(wf))memcpy(&wf,input,sizeof(wf));
@@ -1509,7 +1564,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                 if(status==kIOReturnBusy)status=kIOReturnTimeout;
             }
         } else {
-            const bool retry_retire_busy=(freeing || is_submit || method==NativeAdrenoMethodCloseQueue);
+            const bool retry_retire_busy=!admission && (freeing || is_submit || method==NativeAdrenoMethodCloseQueue);
             for(unsigned tries=0;tries<64 && retry_retire_busy && status==kIOReturnBusy && g.retire_in_flight && connection->live_;++tries) {
                 if(freeing)connection->core_->collectFreedPages(nullptr);
                 waitRetireIdleLocked();
@@ -1519,6 +1574,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                 } else status=kIOReturnNotReady;
             }
         }
+        if(gated)leaveAdmission(entry);
         if(is_submit && !status && connection->scanoutProducer_ &&
            g.scanout_clients==1 && output && output_size==sizeof(NativeAdrenoAbiSubmitReply)) {
             const uint32_t fence=uint32_t(static_cast<const NativeAdrenoAbiSubmitReply *>(output)->fence);
@@ -2251,11 +2307,16 @@ IOReturn NativeAdrenoGpuPublished::newUserClient(task_t owningTask,void *securit
 
 static IOReturn checkCpSwitch()
 {
+    constexpr uint32_t timeoutUs=200000; // same bound as the board's other CP bring-up fences
     uint32_t kit=0,image[8]={};
-    (void)g.context->observeContext(&kit,image);
+    IOReturn status=g.context->observeContext(&kit,image);
     native_adreno_cp_image[16]=kit;for(unsigned i=0;i<8;++i)native_adreno_cp_image[i]=image[i];
+    if(status)return status;
+    uint64_t seen=0;
+    status=g.context->readTtbr0(&seen);
+    if(status || seen!=g.vm->ttbr0())return status?status:kIOReturnNotPermitted;
     NativeAdrenoProcessVm *space=nullptr;
-    IOReturn status=g.context->createVm(&space);
+    status=g.context->createVm(&space);
     native_adreno_cp_check[0]=uint32_t(status);
     if(status)return status;
     NativeAdrenoSubmitBuffer ib{};
@@ -2271,33 +2332,55 @@ static IOReturn checkCpSwitch()
     }
     g.submit->nextPriority(-1);
     if(!status) {
-        status=g.submit->waitAll(&g.clock,2000000);
+        status=g.submit->waitAll(&g.clock,timeoutUs);
         native_adreno_cp_check[3]=uint32_t(status);
     }
-    uint64_t seen=0;
     if(!status) {
         status=g.context->readTtbr0(&seen);
+        if(!status && seen!=space->vm()->ttbr0())status=kIOReturnUnsupported;
         native_adreno_cp_check[4]=uint32_t(status);
     }
-    if(!status && seen!=space->vm()->ttbr0())status=kIOReturnUnsupported;
-    IOReturn freed=g.submit->forgetVm(space->vm(),&g.clock,2000000);
-    if(!freed)freed=g.context->destroyVm(space);
-    /* Every table operation proves the bank's image (TTBR0 aside): a CP switch that changed another register would fail the next one
-     * and poison the kernel table. */
+    /* Check the live bank before teardown. Even a clearable fault fails the probe.
+     * End a stalled transaction before giving its fence one last bounded wait. */
     const IOReturn observed=g.context->observeContext(&kit,image);
     native_adreno_cp_image[17]=kit;for(unsigned i=0;i<8;++i)native_adreno_cp_image[8+i]=image[i];
     if(observed && kit==uint32_t(ArmSmmu4KFault)) {
-        uint32_t far[3]={};
-        if(!g.context->clearFault(image[7],far)) {
-            native_adreno_cp_image[18]=far[0];native_adreno_cp_image[19]=far[1];native_adreno_cp_image[20]=far[2];
-            const IOReturn again=g.context->observeContext(&kit,image);
+        uint32_t fault[4]={};
+        if(!g.context->endFault(fault)) {
+            native_adreno_cp_image[18]=fault[1];native_adreno_cp_image[19]=fault[2];native_adreno_cp_image[20]=fault[3];
+            (void)g.context->observeContext(&kit,image);
             native_adreno_cp_image[21]=kit|0x100;
-            /* The GPU touched an address the probe's table does not map: the switch itself worked. */
-            if(!again && !status && !freed)return kIOReturnSuccess;
         }
     }
-    if(!status && !freed && observed)status=kIOReturnNotPermitted;
+    if(!status)status=observed;
+    /* forgetVm waits for retirement and verifies the CPU restore by readback.
+     * On failure quarantine the VM (including its ASID) instead of recycling it. */
+    IOReturn freed=g.submit->forgetVm(space->vm(),&g.clock,timeoutUs);
+    if(!freed)freed=g.context->destroyVm(space);
+    if(!status && !freed)status=g.context->observeContext(&kit,image);
     return status?status:freed;
+}
+static void configureTables()
+{
+    NativeAdrenoSubmit *const submit=g.submit;
+    native_adreno_cp_aperture[2]=0xffffffffu;
+    IOReturn switching=g.context?g.context->enableSwitching():kIOReturnNotReady;
+    if(!switching)switching=submit->setTableSwitching(submit->preemption()?1:tableMode(),
+        [](void *cookie,uint64_t ttbr0)->IOReturn {return static_cast<NativeAdrenoGpuContext *>(cookie)->writeTtbr0(ttbr0);},g.context);
+    native_adreno_table_switches[6]=uint32_t(switching);
+    if(switching)g.context=nullptr;
+    else if(submit->tableMode()==2) {
+        /* The CP's switch must reach the bank: one NOP submission on a fresh address space, then the bank's TTBR0 is read back. A
+         * switch that did not land falls back to the CPU's. */
+        const IOReturn checked=checkCpSwitch();
+        native_adreno_cp_aperture[2]=uint32_t(checked);
+        if(checked) {
+            submit->abandonCpProbe();
+            IOLog("NativeAdreno: CP table probe failed 0x%x, pending=%u poisoned=%u, using CPU tables\n",
+                  uint32_t(checked),unsigned(submit->outstanding()),unsigned(submit->poisoned()));
+        }
+    }
+    native_adreno_cp_aperture[3]=submit->tableMode();
 }
 /* The GPU interrupt's side of a preemption switch (GpuPowerProbe.cpp's handler calls it): the CP moved to the other ring, whose
  * write pointer is given again. False when no switch was in flight. */
@@ -2389,6 +2472,30 @@ extern "C" unsigned native_adreno_poll_scanout_fence(const NativeGpuScanoutFence
         g.submit->scanoutFenceProgress(fence->fence,fence->ring,complete);
     IOLockUnlock(g.lock);return !valid?0:complete?2:1;
 }
+extern "C" int native_adreno_ring_report(char *out,size_t cap)
+{
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit)return 0;
+    const auto &m=g.submit->ringMetrics();
+    using U=unsigned long long;
+    int n=snprintf(out,cap,
+        "ring=0 cap=%u ring_depth_max=%llu ws_behind_client=%llu throttled_submits=%llu throttle_us=%llu cap_expired=%llu unstamped=%llu"
+        " ws_submits=%llu ws_publish_us=%llu ws_maint_kib=%llu ws_timed=%llu ws_gpu_us=%llu ws_queue_us=%llu"
+        " client_submits=%llu client_publish_us=%llu client_maint_kib=%llu client_timed=%llu client_gpu_us=%llu client_queue_us=%llu"
+        " ws_gpu_8ms=%llu ws_queue_8ms=%llu client_gpu_8ms=%llu client_queue_8ms=%llu",
+        m.limit,U(m.depth_max),U(m.ws_behind_client),U(m.throttled),U(m.throttle_us),U(m.expired),U(m.unstamped),
+        U(m.ws.submits),U(m.ws.publish_us),U(m.ws.maint_kib),U(m.ws.timed),U(m.ws.gpu_us),U(m.ws.queue_us),
+        U(m.client.submits),U(m.client.publish_us),U(m.client.maint_kib),U(m.client.timed),U(m.client.gpu_us),U(m.client.queue_us),
+        U(m.ws.gpu_8ms),U(m.ws.queue_8ms),U(m.client.gpu_8ms),U(m.client.queue_8ms));
+    for(const auto &row:m.recent) {
+        const unsigned id=row.id;
+        if(!id)continue;
+        if(n<0 || size_t(n)>=cap)return -1;
+        const int added=snprintf(out+n,cap-n," c%u=%u/%llu/%llu/%llu",id,row.pid,U(row.timed),U(row.gpu_us),U(row.queue_us));
+        if(added<0 || size_t(added)>=cap-n)return -1;
+        if(row.id==id)n+=added;
+    }
+    return n;
+}
 extern "C" bool native_adreno_fences_detail(uint32_t *submitted,uint32_t *retired,uint32_t *detail)
 {
     return readFences(submitted,retired,detail,false,nullptr);
@@ -2462,20 +2569,14 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.input_bits=input_bits;g.output_bits=output_bits;
     /* Per-process address spaces: without table switching every user connection would be refused (createVm needs it). */
     g.context=NativeAdrenoGpuContextObject();
-    IOReturn switching=g.context?g.context->enableSwitching():kIOReturnNotReady;
-    if(!switching)switching=submit->setTableSwitching(tableMode(),
-        [](void *cookie,uint64_t ttbr0)->IOReturn {return static_cast<NativeAdrenoGpuContext *>(cookie)->writeTtbr0(ttbr0);},g.context);
-    native_adreno_table_switches[6]=uint32_t(switching);
-    if(switching)g.context=nullptr;
-    else if(submit->tableMode()==2) {
-        /* The CP's switch must reach the bank: one NOP submission on a fresh address space, then the bank's TTBR0 is read back. A
-         * switch that did not land falls back to the CPU's. */
-        const IOReturn checked=checkCpSwitch();
-        native_adreno_cp_aperture[2]=uint32_t(checked);
-        if(checked && !submit->outstanding())(void)submit->setTableSwitching(1,
-            [](void *cookie,uint64_t ttbr0)->IOReturn {return static_cast<NativeAdrenoGpuContext *>(cookie)->writeTtbr0(ttbr0);},g.context);
+    configureTables();
+    // Only after the board's TTBR probe, before publishing any connections.
+    if(info && info->chip_id==0x43030b00u && submit->tableMode()==2 && !submit->preemption()) {
+        unsigned limit=1,timeline=1;
+        PE_parse_boot_argn("gpu-cap",&limit,sizeof limit);
+        PE_parse_boot_argn("gpu-timeline",&timeline,sizeof timeline);
+        submit->configureInteractiveRing(limit,timeline?timer:nullptr);
     }
-    native_adreno_cp_aperture[3]=submit->tableMode();
     {
         unsigned status_page=1;
         PE_parse_boot_argn("gpu-status-page",&status_page,sizeof status_page);

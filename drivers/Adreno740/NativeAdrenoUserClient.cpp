@@ -674,7 +674,7 @@ IOReturn NativeAdrenoUserClient::submitInner(const NativeAdrenoAbiSubmitScoped *
     used_=true;
     ring_->useContext(context_);
     submit_->nextOwner(proc_selfpid());
-    submit_->nextIsCompositor(stats_slot_==0);
+    submit_->nextIsCompositor(render_server_ || stats_slot_==0);
     submit_->nextPriority(submitPriority());
     submit_->nextRole(task_get_gpu_role(current_task()));
     const IOReturn status=submit_->submit(vm_,buffers,request->buffer_count,
@@ -1029,6 +1029,9 @@ IOReturn NativeAdrenoUserClient::closeQueue(const NativeAdrenoAbiQueue *request)
     queue={};
     return kIOReturnSuccess;
 }
+// Method 9 on live imports, before the readiness gate. Distinguish a missing
+// producer from rejected registrations and from surfaces already released.
+extern "C" {volatile uint32_t native_adreno_ubwc_requests[4];}
 IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *request)
 {
     if(!request)return kIOReturnBadArgument;
@@ -1036,18 +1039,19 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
     if(request->reserved || request->bytes>NativeAdrenoAbiMetadataBytes)return kIOReturnBadArgument;
     Entry *entry=find(request->handle);
     if(!entry || entry->unreleasable)return kIOReturnBadArgument;
-    if(entry->imported &&
-       ((request->bytes==28u && memcmp(request->text,"UBWC",4)==0) ||
-        (request->bytes==20u && memcmp(request->text,"UBW4",4)==0) ||
-        (request->bytes==4u && memcmp(request->text,"DPUQ",4)==0)) &&
-       !native_adreno_dpu_ubwc_ready())return kIOReturnUnsupported;
-    if(entry->imported && entry->memory.spanCount() &&
-       request->bytes==4u && memcmp(request->text,"DPUQ",4)==0) {
+    const bool query=request->bytes==4u && !memcmp(request->text,"DPUQ",4);
+    const bool direct=request->bytes==20u && !memcmp(request->text,"UBW4",4);
+    const bool companion=request->bytes==28u && !memcmp(request->text,"UBWC",4);
+    if(entry->imported && (query || direct || companion)) {
+        const unsigned slot=query?0u:direct?1u:2u;
+        native_adreno_ubwc_requests[slot]=native_adreno_ubwc_requests[slot]+1;
+        if(!native_adreno_dpu_ubwc_ready())return kIOReturnUnsupported;
+    }
+    if(entry->imported && entry->memory.spanCount() && query) {
         return native_adreno_is_dpu_scanout_surface(entry->memory.spans()[0].physical)
             ?kIOReturnSuccess:kIOReturnNotFound;
     }
-    if(entry->imported && entry->memory.spanCount() &&
-       request->bytes==28u && memcmp(request->text,"UBWC",4)==0) {
+    if(entry->imported && entry->memory.spanCount() && companion) {
         uint64_t compHandle=0;
         uint32_t meta[4]={};
         memcpy(&compHandle,request->text+4,sizeof(compHandle));
@@ -1068,6 +1072,7 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
         }
         memcpy(comp->metadata,"UBWC",4);
         comp->metadata_bytes=4u;
+        native_adreno_ubwc_requests[3]=native_adreno_ubwc_requests[3]+1;
         return kIOReturnSuccess;
     }
     if(entry->imported && ((entry->metadata_bytes==20u && !memcmp(entry->metadata,"UBW4",4)) ||
@@ -1075,13 +1080,14 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
         return entry->metadata_bytes==request->bytes && !memcmp(entry->metadata,request->text,request->bytes)
             ?kIOReturnSuccess:kIOReturnBusy;
     }
-    if(request->bytes==20u && memcmp(request->text,"UBW4",4)==0) {
+    if(direct) {
         uint32_t meta[4]={};
         memcpy(meta,request->text+4,sizeof(meta));
         if(!entry->imported || entry->memory.readOnly() || !entry->memory.spanCount() ||
            meta[3]>entry->memory.bytes())return kIOReturnBadArgument;
         if(!native_adreno_note_ubwc_surface(entry->memory.spans()[0].physical,
                                             meta[3],meta[0],meta[1],meta[2]))return kIOReturnNoResources;
+        native_adreno_ubwc_requests[3]=native_adreno_ubwc_requests[3]+1;
     }
     if(request->bytes)memcpy(entry->metadata,request->text,request->bytes);
     entry->metadata_bytes=request->bytes;

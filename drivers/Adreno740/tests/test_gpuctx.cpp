@@ -41,10 +41,104 @@ static unsigned onBuffers(const NativeAdrenoGpuContext &context,size_t first,uns
         if(calls[c].mapping==context.buffer(i).mapping() && calls[c].op==op)++found;
     return found;
 }
+#if __has_include("HostCpProbe.inc")
+#include "NativeAdrenoSubmit.h"
+#include "ArmSmmu4KMmio.h"
+// The real MMIO binding is arm64-only. This fixture must only access its register peer.
+extern "C" ArmSmmu4KStatus ArmSmmu4KBindMmio(ArmSmmu4KMmio *,ArmSmmu4KIo *) {std::abort();}
+extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
+extern "C" volatile uint32_t native_adreno_table_switches[8];
+extern "C" volatile uint64_t native_adreno_vm_drain[3];
+static volatile uint32_t native_adreno_cp_aperture[4],native_adreno_cp_image[22],native_adreno_cp_check[6];
+static struct {
+    NativeAdrenoGpuContext *context;
+    NativeAdrenoVm *vm;
+    NativeAdrenoSubmit *submit;
+    NativeAdrenoRingClock clock;
+} g;
+#include "HostCpProbe.inc"
+
+enum Probe { Success, WrongAsid, Fault, Timeout };
+static uint32_t commands[8192],timestamps[1024],regs[65536];
+static uint64_t now;
+static int executeProbe(void *cookie)
+{
+    now+=1000;
+    const auto scenario=*static_cast<Probe *>(cookie);
+    for(unsigned i=0;i<64;++i) {
+        if((commands[i]>>28)!=7 || ((commands[i]>>16)&127)!=0x53)continue;
+        CHECK((commands[i]&0x3fff)==4 && commands[i+2]>>16==16 && !commands[i+3] && !commands[i+4]);
+        CHECK(((commands[i+5]>>16)&127)==0x17 && commands[i+6]==0x80000001u);
+        uint64_t table=commands[i+1]|(uint64_t(commands[i+2])<<32);
+        if(scenario==WrongAsid)table^=1ull<<48;
+        std::memcpy(mmio+0x20020/4,&table,8);
+        if(scenario==Fault)mmio[0x20058/4]=2;
+        if(scenario!=Timeout)timestamps[1]=1;
+        return 0;
+    }
+    CHECK(false);return 1;
+}
+static void probeTables(NativeAdrenoGpuContext &context,Probe scenario)
+{
+    NativeAdrenoRing ring;
+    NativeAdrenoSubmit submit;
+    NativeAdrenoRingIo io{nullptr,
+        [](void *,uint32_t r,uint32_t v){regs[r]=v;return 0;},
+        [](void *,uint32_t r,uint32_t *v){*v=regs[r];return 0;},barrier,nullptr,nullptr};
+    NativeAdrenoRingCache cache{nullptr,[](void *,const volatile uint32_t *,size_t){return 0;},
+        [](void *,volatile uint32_t *,size_t){return 0;}};
+    CHECK(!ring.attach(&io,&cache,commands,sizeof commands,GpuRingIova,timestamps,sizeof timestamps,GpuMemptrsIova));
+    CHECK(!submit.attach(context.vm(),&ring));
+    g={&context,context.vm(),&submit,{&scenario,[](void *){return now;},executeProbe}};
+    native_adreno_cp_aperture[0]=1;
+    configureTables();
+    CHECK(!submit.poisoned() && !submit.preemption() && ring.lastSubmitted()==1 && !ring.tablePending());
+    CHECK(submit.tableMode()==(scenario==Success?2u:1u) && native_adreno_cp_aperture[3]==submit.tableMode());
+    CHECK((native_adreno_cp_aperture[2]==0)==(scenario==Success));
+    uint64_t seen=0;
+    CHECK(!context.readTtbr0(&seen));
+    if(scenario==Timeout) {
+        CHECK(submit.outstanding()==1 && context.liveVms()==1 && seen>>48==16);
+        // A late completion allows the CPU path to continue. Keep the old ASID reserved.
+        timestamps[1]=1;
+    } else {
+        CHECK(!submit.outstanding() && !context.liveVms() && seen==context.vm()->ttbr0());
+        CHECK(!mmio[0x20058/4] && mmio[0x20610/4]==16 && mmio[0x207f0/4]==UINT32_MAX);
+    }
+    if(scenario!=Success) {
+        const auto packets=native_adreno_table_switches[0];
+        NativeAdrenoProcessVm *next=nullptr;
+        CHECK(!context.createVm(&next) && next->vm()->ttbr0()>>48==(scenario==Timeout?17u:16u));
+        NativeAdrenoSubmitBuffer ib{};
+        uint32_t fence=0;
+        CHECK(!context.probeBuffer(next,&ib.handle,&ib.iova,&ib.bytes));
+        CHECK(!submit.submit(next->vm(),&ib,1,0,&fence,&g.clock));
+        CHECK(!context.readTtbr0(&seen) && seen==next->vm()->ttbr0() && native_adreno_table_switches[0]==packets);
+        timestamps[1]=fence;
+        CHECK(!submit.forgetVm(next->vm(),&g.clock,1000) && !context.destroyVm(next));
+        return;
+    }
+    NativeAdrenoProcessVm *a=nullptr,*b=nullptr;
+    CHECK(!context.createVm(&a) && !context.createVm(&b));
+    CHECK(a->vm()->ttbr0()>>48==16 && b->vm()->ttbr0()>>48==17);
+    const auto drains=native_adreno_vm_drain[0];
+    const auto packets=native_adreno_table_switches[0];
+    uint32_t fence=0;
+    for(auto *space:{a,b,b,a}) {
+        NativeAdrenoSubmitBuffer ib{};
+        CHECK(!context.probeBuffer(space,&ib.handle,&ib.iova,&ib.bytes));
+        CHECK(!submit.submit(space->vm(),&ib,1,0,&fence,&g.clock));
+    }
+    CHECK(submit.outstanding()==4 && fence==5 && native_adreno_table_switches[0]==packets+3);
+    CHECK(native_adreno_vm_drain[0]==drains);
+    timestamps[1]=fence;
+    CHECK(!submit.forgetVm(a->vm(),&g.clock,1000) && !context.destroyVm(a) && !context.destroyVm(b));
+}
+#endif
 int main()
 {
     const ArmSmmu4KIo io{mmio,SMMU_BYTES,read32,read64,write32,write64,barrier};
-    const unsigned slots[2]={0,1};const uint16_t sids[2]={0,1};
+    const unsigned slots[2]={0,1};const uint16_t sids[2]={0,UINT16_MAX}; // muyu routes user SID 0 only
     native_adreno_maint_all=0;
     reset();
     static NativeAdrenoGpuContext context;
@@ -56,19 +150,20 @@ int main()
     /* Each buffer: the zero fill cleaned, then cleaned and dropped as it is declared; the map into the kernel table adds nothing. */
     CHECK(onBuffers(context,0,NativeAdrenoClean)==GpuBufferCount && onBuffers(context,0,NativeAdrenoCleanInvalidate)==GpuBufferCount &&
         onBuffers(context,0,NativeAdrenoInvalidate)==0);
-    CHECK(native_adreno_sync_skips[0]==GpuBufferCount);
+    constexpr unsigned shared=GpuBufferCount+1; // includes the read-only zero page
+    CHECK(native_adreno_sync_skips[0]==shared);
     CHECK(context.enableSwitching()==kIOReturnSuccess);
     /* A process address space maps every buffer at its fixed address and no CPU cache line is touched for it. */
     NativeAdrenoProcessVm *space=nullptr;
     size_t mark=calls.size();
-    CHECK(context.createVm(&space)==kIOReturnSuccess && space && space->vm() && space->vm()->objectCount()==GpuBufferCount);
+    CHECK(context.createVm(&space)==kIOReturnSuccess && space && space->vm() && space->vm()->objectCount()==shared);
     for(unsigned op=NativeAdrenoClean;op<=NativeAdrenoInvalidate;++op)CHECK(onBuffers(context,mark,op)==0);
-    CHECK(native_adreno_sync_skips[0]==2*GpuBufferCount);
-    /* A submission's pass over that table: nothing to visit, eleven mappings left alone. */
+    CHECK(native_adreno_sync_skips[0]==2*shared);
+    /* A submission's pass over that table: nothing to visit, twelve mappings left alone. */
     const uint64_t left=native_adreno_maint_kind[NativeAdrenoKindDriver][2],visited=native_adreno_maint_walk[1];
     mark=calls.size();
     CHECK(space->vm()->publishMapped()==kIOReturnSuccess && calls.size()==mark);
-    CHECK(native_adreno_maint_kind[NativeAdrenoKindDriver][2]==left+GpuBufferCount && native_adreno_maint_walk[1]==visited);
+    CHECK(native_adreno_maint_kind[NativeAdrenoKindDriver][2]==left+shared && native_adreno_maint_walk[1]==visited);
     /* The probe's store goes through the kernel's mapping of the scratch page: that page is cleaned there. */
     uint64_t handle=0,iova=0;size_t bytes=0;
     mark=calls.size();
@@ -91,6 +186,10 @@ int main()
     mark=calls.size();
     CHECK(context.destroyVm(space)==kIOReturnSuccess && onBuffers(context,mark,NativeAdrenoInvalidate)==GpuBufferCount-1);
     native_adreno_maint_all=0;
+#if __has_include("HostCpProbe.inc")
+    for(auto result:{Success,WrongAsid,Fault,Timeout})probeTables(context,result);
+    std::puts("PASS CP NOP, queued VM changes, ASID reuse, wrong ASID, fault and timeout fallback");
+#endif
     std::printf("PASS: GPU context bring-up declares its 11 buffers (8548 KiB) synchronized; a process address space maps, submits over "
         "and unmaps them with no CPU cache maintenance; the probe cleans the page it stored into; gpu-maint-all restores the passes\n");
 }

@@ -129,7 +129,127 @@ static int exposed(Path &p,bool write_combined=false)
 }
 void NativeAdrenoNotePhase(unsigned,size_t) {}
 extern "C" {extern volatile uint32_t native_adreno_submit_ibs[4],native_adreno_diag,native_adreno_ib_log[4][4+28],native_adreno_ib_log_count;
+    extern volatile uint32_t native_adreno_ring_log[4][4+112],native_adreno_ring_log_count;
+    extern volatile uint64_t native_adreno_vm_drain[3];
     extern volatile uint64_t native_adreno_submit_us[8];}
+static unsigned compositorHints, publishesAtHint;
+extern "C" void sheng_gpu_note_compositor_submit() {++compositorHints;publishesAtHint=cp.publish;}
+// Run the publication-layer admission loop, report and sysctl against the real
+// submit object. A sleep hook models a concurrent caller taking the released lock.
+#include <cerrno>
+namespace admission_test {
+struct Admission {Admission *next=nullptr;};
+static IOLock lock;
+static struct {Admission *head,*tail;IOLock *lock;bool published;NativeAdrenoSubmit *submit;} g{};
+enum {LockWaited,LockHeld,LockSince,NSEC_PER_MSEC=1000000,THREAD_UNINT=0};
+static uint64_t now;
+static uint64_t mach_absolute_time() {return now;}
+static uint32_t microseconds(uint64_t a,uint64_t b) {return uint32_t((b-a)/1000);}
+static void clock_interval_to_deadline(unsigned n,unsigned scale,uint64_t *out) {*out=now+uint64_t(n)*scale;}
+static void (*onSleep)();
+static void IOLockSleepDeadline(IOLock *l,void *,uint64_t deadline,int) {
+    CHECK(deadline>now && deadline-now<=NSEC_PER_MSEC);
+    IOLockUnlock(l);now=deadline;
+    if(onSleep)onSleep();
+    IOLockLock(l);
+}
+static void IOLockWakeup(IOLock *l,void *event,bool) {CHECK(l->held && event==g.head);}
+static uint64_t native_legacy_fence_hist[8];
+static char output[1536];
+#define SYSCTL_HANDLER_ARGS (int oidp,int arg1,int arg2)
+#define SYSCTL_OUT(req,buf,len) (std::memcpy(output,buf,len),0)
+extern "C" int native_adreno_ring_report(char *,size_t) __attribute__((weak));
+#include "HostAdmission.inc"
+#undef SYSCTL_HANDLER_ARGS
+#undef SYSCTL_OUT
+static void testAdmission() {
+    Path p;CHECK(!exposed(p,true));
+    auto &s=p.submit;
+    auto write=[](void *,uint64_t)->IOReturn {return 0;};
+    CHECK(!s.setTableSwitching(1,write,nullptr));
+    s.configureInteractiveRing(1,nullptr);CHECK(!s.ringMetrics().limit);
+    CHECK(!s.setTableSwitching(2,write,nullptr));
+    NativeAdrenoTimer timer;
+    NativeAdrenoTimeIo io{nullptr,[](void *,uint32_t reg,uint32_t *v) {
+        *v=reg==NativeAdrenoTimer::cpLowRegister()?19200:0;return 0;
+    }};
+    CHECK(!timer.attach(&io,NativeAdrenoTimeCp));
+    s.configureInteractiveRing(1,&timer);
+    g={nullptr,nullptr,&lock,true,&s};
+    IOLockLock(&lock);
+    NativeAdrenoSubmitBuffer ib{p.handle,0x800000,4096};
+    uint32_t fence=0;clock_us=1000;
+    Admission first,second,tail;
+    static bool live=true;
+    CHECK(!awaitAdmission(first,live,nullptr));
+    s.nextOwner(81);
+    CHECK(!s.submit(&p.vm,&ib,1,NativeAdrenoQueueRange,&fence,&ringclock) && fence==1);
+    leaveAdmission(first);
+    CHECK(s.clientAtLimit());
+    // WS may submit while the caller sleeps. An IRQ without progress cannot
+    // grant admission. A later missed IRQ is covered by the timed recheck.
+    static unsigned sleeps;
+    static NativeAdrenoSubmitBuffer *buffer=&ib;
+    onSleep=[] {
+        IOLockLock(&lock);
+        if(++sleeps==1) {
+            uint32_t ws=0;g.submit->nextIsCompositor(true);
+            CHECK(!g.submit->submit(nullptr,buffer,1,2*NativeAdrenoQueueRange,&ws,&ringclock) && ws==2);
+            CHECK(g.submit->clientAtLimit() && g.submit->outstanding()==2);
+        } else fencemem[1]=1;
+        IOLockUnlock(&lock);
+    };
+    uint64_t clocks[3]={};
+    CHECK(!awaitAdmission(second,live,clocks) && sleeps==2 && !clocks[LockHeld]);
+    CHECK(!s.clientAtLimit() && s.outstanding()==2 && s.fencePending(2));
+    auto stamp=[](unsigned f,uint32_t begin,uint32_t end) {
+        auto *slot=fencemem+128+(f&63)*4;slot[0]=begin;slot[2]=end;
+    };
+    stamp(1,38400,192000);stamp(2,211200,230400);
+    CHECK(!s.submit(&p.vm,&ib,1,NativeAdrenoQueueRange,&fence,&ringclock) && fence==3);
+    leaveAdmission(second);
+    onSleep=nullptr;
+    CHECK(awaitAdmission(first,live,nullptr)==kIOReturnBusy && s.outstanding()==2);
+    fencemem[1]=3;
+    // Even with hardware space, a later waiter may not bypass the head.
+    CHECK(awaitAdmission(tail,live,nullptr)==kIOReturnBusy);
+    leaveAdmission(tail);CHECK(g.tail==&first && g.head==&first);
+    onSleep=[] {live=false;};
+    CHECK(awaitAdmission(tail,live,nullptr)==kIOReturnNotReady);
+    leaveAdmission(tail);leaveAdmission(first);CHECK(!g.head && !g.tail);
+    IOLockUnlock(&lock);
+    stamp(3,10,100); // stale slot, predates issue
+    clock_us=900000;CHECK(!s.retireCompleted() && !s.outstanding());
+    const auto &m=s.ringMetrics();
+    CHECK(m.depth_max==2 && m.ws_behind_client==1 && m.throttled==4 && m.expired==2);
+    CHECK(m.client.timed==1 && m.client.gpu_us==8000 && m.client.queue_us==1000);
+    CHECK(m.ws.timed==1 && m.ws.gpu_us==1000 && m.ws.queue_us==10000 && m.unstamped==1);
+    CHECK(m.client.gpu_8ms==1 && !m.client.queue_8ms && m.ws.queue_8ms==1 && !m.ws.gpu_8ms);
+    CHECK(!uke_gpu_ring_sysctl(0,0,0) && std::strstr(output,"fence_p95_bucket=na"));
+    native_legacy_fence_hist[2]=19;native_legacy_fence_hist[7]=1;
+    CHECK(!uke_gpu_ring_sysctl(0,0,0) && std::strstr(output,"fence_p95_bucket=lt8 "));
+    CHECK(std::strstr(output,"c1=81/1/8000/1000") && std::strstr(output,"ws_gpu_us=1000"));
+    native_legacy_fence_hist[7]=2;
+    CHECK(!uke_gpu_ring_sysctl(0,0,0) && std::strstr(output,"fence_p95_bucket=ge64"));
+    auto &full=s.ringMetrics();
+    for(auto *work:{&full.ws,&full.client}) {
+        work->submits=UINT64_MAX;work->publish_us=UINT64_MAX;work->maint_kib=UINT64_MAX;
+        work->timed=UINT64_MAX;work->gpu_us=UINT64_MAX;work->queue_us=UINT64_MAX;
+        work->gpu_8ms=UINT64_MAX;work->queue_8ms=UINT64_MAX;
+    }
+    full.limit=UINT32_MAX;full.throttle_us=UINT64_MAX;full.throttled=UINT64_MAX;
+    full.depth_max=UINT64_MAX;full.ws_behind_client=UINT64_MAX;full.unstamped=UINT64_MAX;full.expired=UINT64_MAX;
+    for(auto &row:full.recent) {
+        row.id=UINT32_MAX;row.pid=UINT32_MAX;row.timed=UINT64_MAX;row.gpu_us=UINT64_MAX;row.queue_us=UINT64_MAX;
+    }
+    for(auto &bin:native_legacy_fence_hist)bin=UINT64_MAX/8;
+    CHECK(!uke_gpu_ring_sysctl(0,0,0) && std::strlen(output)<sizeof(output));
+    CHECK(native_adreno_ring_report(output,16)<0);
+    s.configureInteractiveRing(0,nullptr);CHECK(!s.ringMetrics().limit && !s.clientAtLimit());
+    CHECK(!s.detach());g={};
+    std::puts("PASS application FIFO, compositor bypass, deadline, close, late retirement, CP stamp split and sysctl p95");
+}
+}
 static void testSubmissions()
 {
     /* A full ring leaves a requested table pending while hardware still uses the old one. Closing the old VM must leave it. */
@@ -147,16 +267,59 @@ static void testSubmissions()
         state.detached=1;state.context_offset=CB;
         NativeAdrenoVmRegion lower={&process_tables,&arena,&state};
         CHECK(process.attach(&smmuio,&process_context,&streams,&lower,nullptr,32,1000)==0);
-        uint64_t installed=process.ttbr0();
-        auto write=[](void *cookie,uint64_t ttbr)->IOReturn {*static_cast<uint64_t *>(cookie)=ttbr;return 0;};
-        CHECK(p.submit.setTableSwitching(2,write,&installed)==0);
+        struct SwitchPeer {uint64_t installed;NativeAdrenoSubmit *submit;} peer{process.ttbr0(),&p.submit};
+        const auto &installed=peer.installed;
+        // Model muyu's separate CB0 with ID1's 32 x 4 KiB global pages. The
+        // fixture's existing VM tests use CB2. Exercise the real CPU writer.
+        auto write=[](void *cookie,uint64_t ttbr)->IOReturn {
+            constexpr size_t bank0=0x20000;
+            ArmSmmu4KProgramResult result{};
+            auto &peer=*static_cast<SwitchPeer *>(cookie);
+            CHECK(!peer.submit->outstanding());
+            CHECK(ArmSmmu4KWriteContextTtbr0(&smmuio,bank0,ttbr,&result)==ArmSmmu4KSuccess);
+            CHECK(mmio[(bank0+0x20)/4]==uint32_t(ttbr) && mmio[(bank0+0x24)/4]==uint32_t(ttbr>>32));
+            peer.installed=ttbr;return 0;
+        };
+        CHECK(p.submit.setTableSwitching(2,write,&peer)==0);
         p.ring.tableInstalled(process.ttbr0());
         p.ring.useTable(p.vm.ttbr0());
         CHECK(p.ring.tablePending() && installed==process.ttbr0());
         CHECK(p.submit.forgetVm(&process,&ringclock,1000)==0);
         CHECK(installed==p.vm.ttbr0() && !p.ring.tablePending());
+        // Reproduce a compositor switch behind 8 ms of earlier single-ring work.
+        CHECK(!p.submit.setTableSwitching(1,write,&peer));
+        NativeAdrenoMemory ib;
+        uint64_t handle=0;
+        CHECK(!ib.allocate(4096,40,false,4096) && !process.map(&ib,0,0x800000,3,0,2,&handle));
+        NativeAdrenoSubmitBuffer app{p.handle,0x800000,4096},ws{handle,0x800000,4096};
+        uint32_t fence=0;
+        CHECK(!p.submit.submit(&p.vm,&app,1,0,&fence,&ringclock) && fence==1);
+        const uint64_t drains=native_adreno_vm_drain[0],us=native_adreno_vm_drain[1],slow=native_adreno_vm_drain[2];
+        NativeAdrenoRingClock delayed{&cp,cnow,[](void *) {CHECK(false);return 1;}};
+        p.submit.setVmDrainIdle([](void *c) {
+            CHECK(compositorHints && cp.publish==publishesAtHint);
+            cidle(c);if(clock_us==8000)fencemem[1]=1;return 0;
+        });
+        p.submit.nextIsCompositor(true);
+        CHECK(!p.submit.submit(&process,&ws,1,1,&fence,&delayed) && fence==2);
+        CHECK(installed==process.ttbr0() && installed>>48==16 && native_adreno_vm_drain[0]==drains+1 &&
+              native_adreno_vm_drain[1]==us+8000 && native_adreno_vm_drain[2]==slow+1);
+        // Same VM can queue behind itself. A wake without a completed fence must
+        // neither install the kernel table nor release the pending job's references.
+        p.submit.setVmDrainIdle([](void *c) {cidle(c);clock_us+=1999000;return 0;});
+        CHECK(!p.submit.submit(&process,&ws,1,1,&fence,&delayed) && fence==3);
+        CHECK(clock_us==8000 && native_adreno_vm_drain[0]==drains+1);
+        CHECK(p.submit.submit(&p.vm,&app,1,0,&fence,&delayed)==kIOReturnTimeout && !fence);
+        CHECK(installed==process.ttbr0() && p.submit.outstanding()==2 && p.ring.lastSubmitted()==3);
+        // A disabled board hook restores the ordinary clock. Retire both fences before switching.
+        p.submit.setVmDrainIdle(nullptr);
+        NativeAdrenoRingClock fallback{&cp,cnow,[](void *c) {cidle(c);++fencemem[1];return 0;}};
+        CHECK(!p.submit.submit(&p.vm,&app,1,0,&fence,&fallback) && fence==4);
+        CHECK(fencemem[1]==3 && installed==p.vm.ttbr0() && p.submit.outstanding()==1);
+        fencemem[1]=4;
+        CHECK(!p.submit.forgetVm(&process,&ringclock,1000) && !process.unmap(handle) && !ib.release());
         CHECK(process.detach()==0 && process_tables.release()==0);
-        std::puts("PASS a pending table change cannot hide a closing VM from the idle TTBR0 reset");
+        std::puts("PASS TTBR0 close reset, mode-1 drain pause, same-VM bypass, timeout retention and fallback");
     }
     /* One validated indirect-buffer submission with exact ring bytes. */
     {
@@ -702,10 +865,32 @@ static void testSubmissions()
 int main(int argc,char **argv)
 {
     const bool watchOnly=argc==2 && !std::strcmp(argv[1],"--display-watch");
-    if(!watchOnly)testSubmissions();
+    if(!watchOnly) {testSubmissions();admission_test::testAdmission();}
+    {
+        Path p;CHECK(exposed(p)==0);
+        NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};
+        uint32_t fence=0;
+        compositorHints=0;
+        p.submit.nextIsCompositor(true);
+        CHECK(p.submit.submit(&buffer,0,0,&fence)==kIOReturnBadArgument && !compositorHints);
+        const uint32_t before=native_adreno_ring_log_count;
+        native_adreno_diag=0;
+        CHECK(!p.submit.submit(&buffer,1,0,&fence) && !compositorHints);
+        CHECK(native_adreno_ring_log_count==before && fence==1);
+        const unsigned published=cp.publish;
+        native_adreno_diag=1;
+        p.submit.nextIsCompositor(true);
+        CHECK(!p.submit.submit(&buffer,1,0,&fence) && fence==2);
+        CHECK(compositorHints==1 && publishesAtHint==published && cp.publish==published+1);
+        CHECK(native_adreno_ring_log_count==before+1 && native_adreno_ring_log[before&3][0]==2);
+        CHECK(native_adreno_ring_log[before&3][4]==ringmem[46]);
+        native_adreno_diag=0;
+        fencemem[1]=2;CHECK(!p.submit.waitAll(&ringclock,1000));
+        std::puts("PASS validated compositor hint before publication and diagnostic-only framed ring readback");
+    }
     /* P0-4 regression tests: gpu-preempt-aging-us default/override/clamp, restore_wptr_ & keepalive barrier,
-     * and bounded idle-stuck CP_CONTEXT_SWITCH_YIELD recovery (Subcase A bare yield, Subcase B deferred WPTR flush,
-     * busy-GPU guard, and 2-nudge cap falling through to deadReason()==2 at 1 s). */
+     * and bounded idle-stuck CP_CONTEXT_SWITCH_YIELD recovery (framed yield, deferred WPTR flush,
+     * busy-GPU guard, and 4-nudge cap falling through to deadReason()==2 at 1 s). */
     {
         auto makePair=[&](Path &p,NativeAdrenoRing &low,uint32_t *lowmem,size_t lowmem_bytes,uint32_t *lowfence,
             size_t lowfence_bytes,uint8_t rec[2][64],uint8_t info[2][32],
@@ -777,6 +962,7 @@ int main(int argc,char **argv)
             CHECK(!wrote_wptr && p.submit.preemptStats().restored_wptr==0);
             CHECK(gmu.vals.size()==2 && gmu.vals[0]==1 && gmu.vals[1]==0 && cp.barriers>b_before && cp.barriers>gmu.barriers_at[1]);
             /* Work queued on incoming ring during an in-flight switch still restores WPTR once on completion. */
+            clock_us+=1200; // Let the active low ring finish its default minimum slice.
             p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&hf1,&ringclock)==0);
             CHECK((cp.regs[0x08a0]&1) && !p.ring.restorePending());
             p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&hf2,&ringclock)==0);
@@ -785,7 +971,7 @@ int main(int argc,char **argv)
             wrote_wptr=false;for(uint32_t r:cp.writes)if(r==0x0807)wrote_wptr=true;
             CHECK(wrote_wptr && !p.ring.restorePending() && cp.regs[0x0807]==p.ring.writePointer() && p.submit.preemptStats().restored_wptr==1);
         }
-        /* 3. Idle-stuck ring 1 -> ring 0 Subcase A: bare 5-dword CP_CONTEXT_SWITCH_YIELD appended at 10 ms. */
+        /* 3. Idle-stuck ring 1 -> ring 0 Subcase A: a framed yield after 300 us. */
         {
             Path p;NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
             makePair(p,low,lowmem,sizeof(lowmem),lowfence,sizeof(lowfence),rec,info);
@@ -801,13 +987,14 @@ int main(int argc,char **argv)
             p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&hf,&ringclock)==0);
             CHECK(cp.regs[0x08a0]==0x341);
             const uint32_t nudges0=native_adreno_preempt_nudges;
-            clock_us+=5000;CHECK(p.submit.retireCompleted()==0);
+            clock_us+=300;CHECK(p.submit.retireCompleted()==0);
             CHECK(native_adreno_preempt_nudges==nudges0 && low.writePointer()==before_wptr);
-            clock_us+=6000;CHECK(p.submit.retireCompleted()==0);
-            const uint32_t expected_wptr=(before_wptr+5u)&8191u;
+            ++clock_us;CHECK(p.submit.retireCompleted()==0);
+            const uint32_t expected_wptr=(before_wptr+32u)&8191u;
             CHECK(native_adreno_preempt_nudges==nudges0+1 && low.writePointer()==expected_wptr && cp.regs[0x0807]==expected_wptr);
-            CHECK(lowmem[(before_wptr+0)&8191]==0x706b0004u && lowmem[(before_wptr+1)&8191]==0u &&
-                  lowmem[(before_wptr+2)&8191]==0u && lowmem[(before_wptr+3)&8191]==1u && lowmem[(before_wptr+4)&8191]==0u);
+            CHECK(((lowmem[before_wptr]>>16)&0x7fu)==0x17 && lowmem[(before_wptr+26)&8191]==0x100u);
+            CHECK(lowmem[(before_wptr+27)&8191]==0x706b0004u && lowmem[(before_wptr+28)&8191]==0u &&
+                  lowmem[(before_wptr+29)&8191]==0u && lowmem[(before_wptr+30)&8191]==1u && lowmem[(before_wptr+31)&8191]==0u);
             cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq() && p.submit.deadReason()==0 && p.ring.current());
         }
         /* 4. Idle-stuck ring 1 -> ring 0 Subcase B: ring-1 job queued mid-switch -> deferred WPTR flushed without extra yield. */
@@ -832,7 +1019,7 @@ int main(int argc,char **argv)
                   cp.regs[0x0807]==queued_wptr && !low.restorePending());
             cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq() && p.submit.deadReason()==0 && p.ring.current());
         }
-        /* 5. Busy GPU is never nudged; hangCheck nudges without false hang; wedged CP caps at 2 nudges and times out at 1 s. */
+        /* 5. Busy GPU is never nudged. A wedged CP caps at 4 nudges and times out at 1 s. */
         {
             Path p;NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
             makePair(p,low,lowmem,sizeof(lowmem),lowfence,sizeof(lowfence),rec,info);
@@ -849,7 +1036,7 @@ int main(int argc,char **argv)
             const uint32_t nudges0=native_adreno_preempt_nudges;
             /* Busy GPU (GPU_BUSY_IGN_AHB) or RPTR != WPTR must never be nudged. */
             cp.regs[0x0210]=0x800001;cp.regs[0x0806]=base_wptr;cp.regs[0x0807]=base_wptr;
-            clock_us+=20000;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0);
+            clock_us+=1000;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0);
             cp.regs[0x0210]=1;cp.regs[0x0806]=base_wptr-1;cp.regs[0x0807]=base_wptr;
             CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0);
             /* Prime hangCheck once before idle-stuck nudge, then verify hangCheck nudges cleanly without false hang. */
@@ -857,13 +1044,14 @@ int main(int argc,char **argv)
             CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung);
             cp.regs[0x0806]=base_wptr;cp.regs[0x0807]=base_wptr;
             CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung && native_adreno_preempt_nudges==nudges0+1);
-            /* Simulate CP still stuck after 1st nudge -> 2nd nudge at 50 ms, then capped at 2 until 1 s deadReason()==2. */
+            for(unsigned i=1;i<=3;++i) {
+                cp.regs[0x0806]=low.writePointer();cp.regs[0x0807]=low.writePointer();
+                clock_us=100+2000*i;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+i);
+                ++clock_us;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+i+1);
+            }
             cp.regs[0x0806]=low.writePointer();cp.regs[0x0807]=low.writePointer();
-            clock_us=100+49000;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+1);
-            clock_us=100+51000;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+2);
-            cp.regs[0x0806]=low.writePointer();cp.regs[0x0807]=low.writePointer();
-            clock_us=100+500000;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+2 && p.submit.deadReason()==0);
-            clock_us=100+1000001;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+2 && p.submit.deadReason()==2);
+            clock_us=100+500000;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+4 && p.submit.deadReason()==0);
+            clock_us=100+1000001;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+4 && p.submit.deadReason()==2);
         }
         std::puts("PASS P0-4 gpu-preempt-aging-us tunable, restore_wptr_/keepalive barrier, and idle-stuck yield recovery");
         };

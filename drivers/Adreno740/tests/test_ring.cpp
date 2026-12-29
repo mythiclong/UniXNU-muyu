@@ -288,7 +288,12 @@ int main()
         bool update=false,snapshot=false,amble=false;
         for(size_t i=0;i<r.writePointer();++i) {
             const auto h=ring[i];if(h>>28!=7)continue;
-            if((h>>16&127)==0x53) {CHECK(ring[i+1]==0x20000000 && ring[i+2]==0x56780000);update=true;}
+            if((h>>16&127)==0x53) {
+                CHECK(!update && i==19 && h==0x70d30004u); // type 7, odd parity, four payload dwords
+                CHECK(ring[i+1]==0x20000000 && ring[i+2]==0x56780000 && !ring[i+3] && !ring[i+4]);
+                CHECK((ring[i+11]>>16&127)==0x17 && ring[i+12]==0x80000001u); // BR sync after snapshot
+                update=true;
+            }
             if((h>>16&127)==0x3d) {CHECK(update && ring[i+1]==0x108080 && ring[i+3]==0x20000000 && ring[i+4]==0x56780000);snapshot=true;}
             if((h>>16&127)==0x55) {CHECK(ring[i+1]==0x108040 && ring[i+3]==(11|(3<<20)));amble=true;}
         }

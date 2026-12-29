@@ -4,6 +4,8 @@ UEFI GOP framebuffer and MobileFramebuffer integration.
 
 CPU and GPU scanout are supported. With `vsync=<Hz>`, a work-loop timer sends the MobileFramebuffer vsync message to the compositor.
 
+On muyu, `vsync-fixed=1` makes the advertised minimum and maximum intervals equal and defaults idle DFPS to off. An explicit `auto-dfps` takes precedence. The macOS Metal addon handles `ca-triple-buffer=1` inside WindowServer. Check its log for `CA_FORCE_TRIPLE_BUFFERED_LATENCY set`. In `kern.unixnu_display` compare deltas of accepted validations, rejected requests and gaps >=33 or >=100 ms between accepted validations with direct presents. Idle time also contributes gaps. Validation-to-flip time includes fence waits. The peak validated depth is cumulative since boot.
+
 Swaps carry one full-screen surface: 8-bit BGRA, plain or in the one-plane compressed spelling, or half-float RGBA. With `dpu-scanout=2` the display pipes fetch an 8-bit surface themselves. A half-float surface cannot be fetched: the GPU client converts it into the scanout memory (`fb-gpu=1`), or the CPU does when no client takes it. `fb-half=2` reads half-float values as already encoded. A render server that takes the device for a virtual machine presents half float. `native_legacy_formats` counts the swaps of each format, the swaps refused for their format and the frames on each path.
 
 Direct display keeps the first successful GPU fence snapshot for each swap. Busy or unavailable queries retry after 200 microseconds. Reaching 250 milliseconds records a slow wait; the current frame stays on screen until the target completes or the display family cancels the swap. Cancellation clears the pending fence timer and snapshot.

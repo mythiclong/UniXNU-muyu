@@ -245,6 +245,9 @@ void native_legacy_vsync_observed(unsigned event,unsigned hz) {
 }
 // What the compositor presents and where each frame goes (NativeLegacyDisplay.cpp native_legacy_formats).
 extern "C" volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_swapstat[16];
+static uint64_t previousAcceptedUs;
+static uint32_t swapGap33,swapGap100;
 // The scanout report: the prepare counters, the refresh tick (sent stays 0 while no client asks for vsync messages: the macOS render server
 // paces itself with its own display timer at the published refresh interval), then the formats: swaps accepted as BGRA/compressed BGRA/half
 // float, refused for their format with the last such format, and the frames' paths: fetched by the display pipes, copied by the GPU client
@@ -258,9 +261,21 @@ extern "C" unsigned native_legacy_prepare_report(char *out,unsigned cap) {
         const volatile uint32_t *f=native_legacy_formats;
         at+=(unsigned)snprintf(out+at,cap-at," fmt %u/%u/%u no %u:%08x direct %u gpu %u/%u cpu %u/%u",f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9]);
     }
+    if(at<cap)at+=(unsigned)snprintf(out+at,cap-at,
+        " validated=%u rejected=%u gap_33ms=%u gap_100ms=%u validation_to_flip_us=%u validated_max=%u",
+        native_legacy_swap_accepted_count,native_legacy_swap_rejected_count,
+        __atomic_load_n(&swapGap33,__ATOMIC_RELAXED),__atomic_load_n(&swapGap100,__ATOMIC_RELAXED),
+        native_legacy_swapstat[14],native_legacy_swapstat[15]);
     return at;
 }
 void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const void *request,const void *surface) {
+    if(accepted) {
+        const uint64_t now=probeNowUs(),last=__atomic_exchange_n(&previousAcceptedUs,now,__ATOMIC_RELAXED);
+        if(last && now>last) {
+            if(now-last>=33000)__atomic_fetch_add(&swapGap33,1u,__ATOMIC_RELAXED);
+            if(now-last>=100000)__atomic_fetch_add(&swapGap100,1u,__ATOMIC_RELAXED);
+        }
+    }
     if(accepted)native_legacy_swap_stage(0);
     if(accepted)native_legacy_swap_accepted_count=native_legacy_swap_accepted_count+1;
     else {native_legacy_swap_rejected_count=native_legacy_swap_rejected_count+1;recordRejectedSwap(reason,request,surface);}

@@ -10,7 +10,9 @@ import tempfile
 source = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / 'NativeLegacyDisplay.cpp'
 text = source.read_text()
 methods = []
-for start, end, keep in [('    void disarmFenceWatch()', '    IOTimerEventSource *fenceTimer=', ''),
+for start, end, keep in [('    bool autoDfpsEnabled()', '    // Pure-VFP', ''),
+                         ('    bool getRefreshAttributes(', '    // A swap the client submitted', ''),
+                         ('    void disarmFenceWatch()', '    IOTimerEventSource *fenceTimer=', ''),
                          ('    bool gpuWrote(', '    static void fenceFired(', ''),
                          ('    void fenceTick(', '    void flipStagedNow()', ''),
                          ('    void pollBootLatch()', '    void latchTick()', ''),
@@ -22,6 +24,7 @@ harness = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include "NativeDpuBackend.h"
 #include "NativeTimedPresent.h"
 #include "NativeScanReturn.h"
@@ -36,6 +39,7 @@ static void absolutetime_to_nanoseconds(uint64_t time, uint64_t *out) { *out = t
 static uint64_t nowUs() { return clockNow / 1000; }
 static uint32_t native_legacy_direct[14];
 static uint64_t native_legacy_e1_stats[16];
+static uint64_t native_legacy_fence_hist[8];
 static uint64_t native_legacy_last_display_wait;
 static uint64_t native_legacy_swap_timeouts;
 static const NativeDpuBackendOps *gDpuBackendOps = nullptr;
@@ -95,7 +99,19 @@ struct Timer {
     void cancelTimeout() { delay = 0; }
 };
 
-struct Display {
+static int fixedArg = -1, dfpsArg = -1;
+static void PE_parse_boot_argn(const char *name, unsigned *v, size_t) {
+    int value = std::strcmp(name, "vsync-fixed") == 0 ? fixedArg : dfpsArg;
+    if (value >= 0) *v = unsigned(value);
+}
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns; }
+static void native_legacy_vsync_observed(unsigned event, unsigned hz) { assert(event == 5 && hz == 120); }
+struct IOMobileFramebufferLegacy {
+    bool getRefreshAttributes(uint64_t *, bool) { return true; }
+};
+struct Display : IOMobileFramebufferLegacy {
+    int8_t autoDfpsEnabledCached = -1;
+    unsigned activeRefreshHz() { return 120; }
     struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; uint64_t used, physical, midPhysical, lastPhysical; };
     struct E1Snapshot { bool valid; uint32_t globalTarget, surfTarget[2]; uint64_t startUs, surfReadyUs, globalReadyUs; uint16_t flags; uint32_t fenceWaitUs; };
     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
@@ -139,6 +155,18 @@ static void query(bool known, uint32_t submitted = 0, uint32_t retired = 0, uint
 }
 
 int main() {
+    uint64_t words[4] = {};
+    Display variable;
+    assert(variable.autoDfpsEnabled() && variable.getRefreshAttributes(words, false));
+    assert(words[0] == (1ull<<32)/120 && words[2] == (1ull<<32)/48);
+    fixedArg = 1;
+    Display fixed;
+    assert(!fixed.autoDfpsEnabled() && fixed.getRefreshAttributes(words, false));
+    assert(words[0] == (1ull<<32)/120 && words[2] == words[0] && words[3] == words[1]);
+    dfpsArg = 1;
+    Display overridden;
+    assert(overridden.autoDfpsEnabled());
+    std::puts("PASS: fixed 120 Hz, variable 48-120 Hz and idle DFPS default/override");
     OriginalLegacySwapRequest a, b;
     Display d;
     // Known pending target, then a busy query.
@@ -187,6 +215,7 @@ int main() {
     clockNow += 4550000;
     pipeline.fenceTick(true);
     assert(pipeline.stagedReady && pipeline.lastFenceWaitUs == 16550 && !pipeline.timer.delay);
+    assert(native_legacy_fence_hist[5] == 1);
     assert(native_legacy_e1_stats[12] == 1 && pipeline.passed == 1);
     pipeline.stagedReady = false; pipeline.stagedRequest = &b;
     surface.global_submitted = 44; surface.ring_done[0] = 40;
@@ -196,6 +225,7 @@ int main() {
     pipeline.fenceTick(false);
     assert(pipeline.stagedReady && !pipeline.timer.delay && disarms == 1);
     assert(native_legacy_e1_stats[15] == 1 && native_legacy_e1_stats[13] == 2);
+    assert(native_legacy_fence_hist[4] == 1 && native_legacy_fence_hist[5] == 1);
     pipeline.fenceTick(true);
     assert(native_legacy_e1_stats[12] == 1 && pipeline.passed == 2);
     querySurf = nullptr; noteDisplayWait = nullptr;

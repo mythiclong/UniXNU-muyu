@@ -237,6 +237,9 @@ extern "C" {volatile uint32_t native_adreno_ib_log[4][4+28];volatile uint32_t na
  * over the mappings with its cache maintenance (and every 64th time the coherence sample), [4] the submission log, [5] the table
  * switch, the ring and the job record, [6] all of it. A wait_fence before the submission is not in it. */
 extern "C" {volatile uint64_t native_adreno_submit_us[8];}
+// CPU table changes, cumulative time draining earlier jobs, drains >= 8 ms.
+extern "C" {volatile uint64_t native_adreno_vm_drain[3];}
+extern "C" void sheng_gpu_note_compositor_submit(void) __attribute__((weak_import));
 extern "C" volatile uint32_t native_adreno_table_switches[8];
 /* Where the last recover() stopped: [0] the step (1 fence read, 2 restart hook, 3 table write, 4 nop encode, 5 replay vm, 6 replay submit), [1] the IOReturn or value there, [2] fence, [3] last submitted. */
 extern "C" {volatile uint32_t native_adreno_recover_trace[4];}
@@ -246,7 +249,7 @@ extern "C" {volatile uint32_t native_adreno_recover_trace[4];}
  * ring the CP ran at submit << 16 | switch in flight << 20 | restarts that replayed it << 24, [7] when it was last replayed (us, 0 never).
  * native_adreno_tl_count is the total. */
 /* diag=1, set by the service before any client attaches: the driver's diagnostics (the jobs' timeline, the CP stamps) run only then. */
-extern "C" {volatile uint32_t native_adreno_diag;}
+extern "C" volatile uint32_t native_adreno_diag;
 extern "C" {volatile uint64_t (*native_adreno_tl)[8]=nullptr;volatile uint32_t native_adreno_tl_cap=0;volatile uint32_t native_adreno_tl_count;}
 /* The stall handler's actions (the newest 32): [0] time (us), [1] fence, [2] event (1 write pointer given again and translations dropped, 3 bus drain,
  * 4 snapshot, 0 the stall ended) | timed-out waits << 8, [3] time the fence had been pending (us), [4] read and write pointer before | after << 32 for
@@ -256,6 +259,39 @@ extern "C" volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 extern "C" {volatile uint32_t native_adreno_job_time[8];volatile uint64_t native_adreno_long_jobs[8][8],native_adreno_slow_jobs[16][8];
     volatile uint32_t native_adreno_stall_kick[26];}
 static uint64_t stall_kick_us;   /* when the last first stage acted (us, the submission clock) */
+void NativeAdrenoSubmit::configureInteractiveRing(unsigned limit,const NativeAdrenoTimer *timer)
+{
+    if(!attached_ || table_mode_!=2 || ring_count_!=1 || outstanding())return;
+    metrics_.limit=limit;
+    issue_timer_=timer;
+    ring_->setTimeline(timer!=nullptr);
+}
+// A completed job can still have pending CPU cache work. Count only fences
+// ahead of the hardware prefix. On a failed read conservatively count all.
+unsigned NativeAdrenoSubmit::pendingDepth(unsigned *clients) const
+{
+    unsigned depth=0;*clients=0;
+    uint32_t done=0;
+    const bool known=!ring_->fenceValue(&done);
+    for(const auto &job:jobs_)if(job.active && (!known || int32_t(job.fence-done)>0)) {
+        ++depth;
+        if(!job.is_ws)++*clients;
+    }
+    return depth;
+}
+bool NativeAdrenoSubmit::clientAtLimit() const
+{
+    if(!metrics_.limit || !attached_ || poisoned_ || ring_count_!=1 || table_mode_!=2)return false;
+    unsigned clients=0;
+    pendingDepth(&clients);
+    return clients>=metrics_.limit;
+}
+static uint64_t maintainedKiB()
+{
+    uint64_t total=0;
+    for(unsigned i=0;i<NativeAdrenoKindCount;++i)total+=native_adreno_maint_kind[i][1];
+    return total;
+}
 /* Every retired job, whatever the diagnostics: the duration of a job from the CP's stamps when its ring wrote them, else from the
  * driver's clock (see native_adreno_job_time). The 8 longest since boot and the newest 16 over a 120 Hz frame name the job: its
  * process, queue, ring, priority, IBs and their size. */
@@ -264,6 +300,35 @@ void NativeAdrenoSubmit::noteJobTime(const Job &job,uint32_t stamped,uint64_t st
     const uint64_t now=clock_now_?clock_now_(clock_cookie_):0;
     const unsigned r=job.ring<2?job.ring:0;
     const bool newest=!ring_retired_fence_[r] || (int32_t)(job.fence-ring_retired_fence_[r])>0;
+    if(issue_timer_) {
+        // Use the same 19.2 MHz counter for all three timestamps. Never turn
+        // delayed CPU retirement, a replay or a reused 64-entry slot into GPU time.
+        if(stamped==31 && !job.replays && job.issue_ticks && start>=job.issue_ticks && end>start &&
+           end-job.issue_ticks<UINT64_C(19200000)*60 && ring_->lastSubmitted()-job.fence<64) {
+            auto &work=job.is_ws?metrics_.ws:metrics_.client;
+            work.timed=work.timed+1;
+            const uint64_t gpu=(end-start)*10/192,queue=(start-job.issue_ticks)*10/192;
+            work.gpu_us=work.gpu_us+gpu;
+            work.queue_us=work.queue_us+queue;
+            if(gpu>=8000)work.gpu_8ms=work.gpu_8ms+1;
+            if(queue>=8000)work.queue_8ms=work.queue_8ms+1;
+            const uint32_t id=uint32_t(job.queue>>32);
+            if(id) {
+                auto *row=&metrics_.recent[0];
+                for(auto &candidate:metrics_.recent) {
+                    if(candidate.id==id) {row=&candidate;break;}
+                    if(candidate.last<row->last)row=&candidate;
+                }
+                if(row->id!=id) {
+                    row->id=0;row->pid=uint32_t(job.owner);
+                    row->timed=0;row->gpu_us=0;row->queue_us=0;
+                }
+                row->gpu_us=row->gpu_us+gpu;row->queue_us=row->queue_us+queue;
+                row->timed=row->timed+1;row->last=metrics_.ws.timed+metrics_.client.timed;
+                row->id=id;
+            }
+        } else metrics_.unstamped=metrics_.unstamped+1;
+    }
     uint64_t us=0;unsigned source=0;
     /* status 31: attached, stamps on, page big enough, acquired, slot read; the stamps count 19.2 MHz ticks. A slot whose end is not
      * after its start, or that spans more than a minute, is another fence's (64 slots) and is not used. */
@@ -526,6 +591,14 @@ IOReturn NativeAdrenoSubmit::setTableSwitching(unsigned mode,IOReturn (*write)(v
     }
     return kIOReturnSuccess;
 }
+void NativeAdrenoSubmit::abandonCpProbe()
+{
+    /* Change future submissions only. forgetVm has either restored the kernel table or
+     * retained the private probe VM. In the latter case table_vm_ must stay on the
+     * probe so even a kernel submit waits for its fence before writing TTBR0.
+     * Never reset the ring, discard a job or clear poison to force a fallback. */
+    table_mode_=1;
+}
 /* Makes vm the table the GPU runs for the next submission. Mode 1: once every earlier job has finished, the CPU writes TTBR0 (the bank
  * caches translations per ASID, so the switch needs no TLB operation). Mode 2: the ring's next prologue carries the switch, which the CP
  * runs after every earlier submission. */
@@ -535,7 +608,15 @@ IOReturn NativeAdrenoSubmit::useVm(NativeAdrenoVm *vm,const NativeAdrenoRingCloc
     if(table_mode_==2) {ring(index)->useTable(vm->ttbr0());table_vm_=vm;return kIOReturnSuccess;}
     if(vm==table_vm_)return kIOReturnSuccess;
     if(!clock)return kIOReturnBadArgument;
+    const uint64_t start=clock->now_us?clock->now_us(clock->cookie):0;
     IOReturn status=waitAll(clock,2000000);
+    if(clock->now_us) {
+        const uint64_t end=clock->now_us(clock->cookie);
+        const uint64_t us=end>=start?end-start:0;
+        native_adreno_vm_drain[0]=native_adreno_vm_drain[0]+1;
+        native_adreno_vm_drain[1]=native_adreno_vm_drain[1]+us;
+        if(us>=8000)native_adreno_vm_drain[2]=native_adreno_vm_drain[2]+1;
+    }
     if(status)return status;
     status=write_table_(table_cookie_,vm->ttbr0());
     if(status)return poison();
@@ -982,6 +1063,7 @@ IOReturn NativeAdrenoSubmit::detach()
     resetDisplayProgress();
     resetSurfaceGenTable();
     global_imports_.release();
+    issue_timer_=nullptr;metrics_.limit=0;
     __atomic_store_n(&attached_,false,__ATOMIC_RELEASE);vm_=nullptr;ring_=nullptr;return kIOReturnSuccess;
 }
 bool NativeAdrenoSubmit::queueOutstanding(uint64_t queue) const
@@ -1115,6 +1197,9 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     /* Never run publishForDevice() (dc cvac) or enqueue GPU DMA while any unlocked dc civac is in flight
      * (excludes cross-VM owned<->imported physical aliases as well as same-VM pinned mappings). */
     if(hasAnyRetiring() || vm_->hasPinnedConflict(manifest,handles,handle_count))return kIOReturnBusy;
+    // Hint after validation, before cache publication and any CPU TTBR0 drain.
+    // Under the submission lock the board may only signal its governor, never vote inline.
+    if(is_ws && &sheng_gpu_note_compositor_submit)sheng_gpu_note_compositor_submit();
     IOReturn swept=retireCompleted(defer_submit_acquire_);
     if(swept)return nativeAdrenoSubmitRejected(swept,NativeAdrenoSubmitRetirement);
     if(defer_submit_acquire_ && outstanding()>=64) {
@@ -1200,6 +1285,8 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         }
     }
     lap(2);
+    const bool measure=issue_timer_ || metrics_.limit;
+    const uint64_t before_kib=measure?maintainedKiB():0;
     /* The coherence sample reads the first IB's word through a fresh uncached mapping before and after the publication: every 64th
      * submission only (two such mappings per submission were CPU time on every frame). */
     static uint32_t coherence_turn;
@@ -1249,7 +1336,13 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     }
     lap(4);
     target->useContext(ring(0)->context());
-    status=useVm(vm,clock,index);
+    /* Only change the pause inside a normal mode-1 submit. Keep the board clock
+     * for recovery, teardown and preemption. waitAll still proves every fence. */
+    if(table_mode_==1 && vm!=table_vm_ && !preemption() && clock && clock->now_us && vm_drain_idle_) {
+        NativeAdrenoRingClock drain=*clock;
+        drain.idle=vm_drain_idle_;
+        status=useVm(vm,&drain,index);
+    } else status=useVm(vm,clock,index);
     if(status) {
         for(size_t i=0;i<handle_count;++i) {vm_->retireJobAfterCompletion(handles[i]);++stats_.references_retired;}
         return nativeAdrenoSubmitRejected(status,NativeAdrenoSubmitTable,index,0,vm->ttbr0());
@@ -1260,6 +1353,10 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     uint32_t base=fence_issued_;
     for(unsigned i=0;i<ring_count_;++i)if((int32_t)(ring(i)->lastSubmitted()-base)>0)base=ring(i)->lastSubmitted();
     const uint32_t number=(value=base)+1;
+    unsigned clients=0;
+    const unsigned ahead=measure?pendingDepth(&clients):0;
+    uint64_t issue=0;
+    if(issue_timer_ && issue_timer_->read(&issue))issue=0;
     status=preemption()?target->submitFramed(words,word_count,number,&value):target->submitFramed(words,word_count,&value);
     if(status) {
         if(status==kIOReturnBadArgument) {
@@ -1299,6 +1396,15 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     job->level=&native_gpu_dcvs?native_gpu_dcvs[1]:0;
     job->owner=next_owner_;next_owner_=0;
     job->is_ws=is_ws;
+    job->issue_ticks=issue;
+    if(measure) {
+        auto &work=is_ws?metrics_.ws:metrics_.client;
+        work.submits=work.submits+1;
+        work.publish_us=work.publish_us+laps[3];
+        work.maint_kib=work.maint_kib+(maintainedKiB()-before_kib);
+        if(ahead+1>metrics_.depth_max)metrics_.depth_max=ahead+1;
+        if(is_ws && clients)metrics_.ws_behind_client=metrics_.ws_behind_client+1;
+    }
     job->write_count=0;
     if(scoped_imports) {
         bool complete=true;

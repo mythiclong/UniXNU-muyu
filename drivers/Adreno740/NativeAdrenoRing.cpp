@@ -36,8 +36,8 @@ enum : uint32_t {
     RingCcuInvalidateDepth = 0x18,
     RingCcuInvalidateColor = 0x19,
     /* What the SQE's CP_SMMU_TABLE_UPDATE handler does before it switches tables (a740_sqe.fw, qrisc-disasm): CACHE_FLUSH7 (0x32)
-     * and CACHE_INVALIDATE7 (0x33) with a wait for idle (CP_WAIT_FOR_IDLE 0x26). Linux gets these from that packet on every context
-     * switch; this ring never sends it, and event 0x31 is only CACHE_CLEAN on A7XX, so nothing else ever invalidated UCHE. */
+     * and CACHE_INVALIDATE7 (0x33) with a wait for idle (CP_WAIT_FOR_IDLE 0x26). Keep these events explicit even without a
+     * table packet (CPU switching). Event 0x31 is only CACHE_CLEAN on A7XX. This is not an SMMU TLB invalidation. */
     RingCacheFlush7 = 0x32,
     RingCacheInvalidate7 = 0x33,
     RingWaitForIdle = 0x26,
@@ -99,6 +99,7 @@ static uint32_t ilog2(size_t value)
 /* The last submissions as the CP will read them: [slot] fence, start index, end index, word count, then up to 112 ring words from the start. The board log
  * prints them, so a fence the GPU never wrote can be compared with the packets that should have written it. */
 extern "C" {volatile uint32_t native_adreno_ring_log[4][4+112];volatile uint32_t native_adreno_ring_log_count;}
+extern "C" {volatile uint32_t native_adreno_diag;}
 /* GPU page table switches: [0] by the CP (CP_SMMU_TABLE_UPDATE in a framed prologue), [1] by the CPU while the GPU was idle, [2] process
  * tables made, [3] process tables freed, [4] live process tables, [5] their peak, [6] the last failure (IOReturn), [7] its step. */
 extern "C" {volatile uint32_t native_adreno_table_switches[8];}
@@ -652,13 +653,13 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
      * leaves it (the switch back stays pending with STOP set). */
     status=framed?emitFramedFence(at,number,&end,preempt_):emitFence(at,number,&end);
     if(status)return status;
-    /* Whole-ring publication is deliberate: a submission may wrap, and one
-     * clean of the owned pool is cheaper than a split range proof. */
-    {
+    // Reading back write-combined ring memory before WPTR stalls the submitter.
+    // Keep bring-up packets and explicit diagnostics, skip ordinary framed traffic.
+    if(!framed || native_adreno_diag) {
         const uint32_t slot=native_adreno_ring_log_count&3;
         const uint32_t total=(end-next_)&mask;
         volatile uint32_t *record=native_adreno_ring_log[slot];
-        record[0]=seqno_+1;record[1]=next_;record[2]=end;record[3]=total;
+        record[0]=number;record[1]=next_;record[2]=end;record[3]=total;
         for(uint32_t i=0;i<112;++i)record[4+i]=i<total?ring_[(next_+i)&mask]:0;
         native_adreno_ring_log_count=native_adreno_ring_log_count+1;
     }
