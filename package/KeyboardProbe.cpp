@@ -126,7 +126,7 @@ struct Keyboard {
     uint32_t outputSeen, powerSeen;
     uint8_t lastHallSample;
     bool attached, inputEnabled, lid, tablet, caps, mic, micKeyDown, busInterrupt, gpioInterrupt, asleep;
-    uint64_t hallPoll, hidRetry;
+    uint64_t hallPoll, hidRetry, clamshellRetryAt;
     uint64_t diagnosticDue;
     uint32_t diagnosticEmpty, diagnosticBad, diagnosticKinds[4], sleepIrqs;
     bool diagnostic;
@@ -642,14 +642,22 @@ void publishLid(bool closed) {
     Keyboard *kb = gKb;
     const bool changed = __atomic_exchange_n(&gCoverClosed, closed, __ATOMIC_ACQ_REL) != closed;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    if (changed && uke_backlight_lid) uke_backlight_lid(closed);
-    if (changed || !kb->clamshellAnnounced) {
+    if (changed) {
+        kb->clamshellAnnounced = false;
+        kb->clamshellRetryAt = 0;
+        if (uke_backlight_lid) uke_backlight_lid(closed);
+    }
+    if (!kb->clamshellAnnounced && nowMs() >= kb->clamshellRetryAt) {
+        const bool retry = kb->clamshellRetryAt != 0;
         if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
             const UInt32 msg = closed ? kIOPMClamshellClosed : kIOPMClamshellOpened;
             const IOReturn rc = root->receivePowerNotification(msg);
-            kb->clamshellAnnounced = true;
-            IOLog("UKE KBD: clamshell closed=%u pmrd_rc=0x%x\n", closed, (unsigned)rc);
+            kb->clamshellAnnounced = rc == kIOReturnSuccess;
+            if (!retry || kb->clamshellAnnounced)
+                IOLog("UKE KBD: clamshell closed=%u pmrd_rc=0x%x\n", closed, (unsigned)rc);
         }
+        // Existing Hall polls retry a missed edge. No extra wakeups or repeated backlight changes.
+        kb->clamshellRetryAt = kb->clamshellAnnounced ? 0 : nowMs() + (retry ? 1000 : 100);
     }
 #else
     if (kb->coverSensor && (changed || !kb->coverSensorReported)) {

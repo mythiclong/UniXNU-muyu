@@ -737,15 +737,26 @@ static void touchThread(void *, wait_result_t) {
                 if (n >= 0) {
                     const bool lidClosed = uke_keyboard_lid_closed && uke_keyboard_lid_closed();
                     const enum touch_lid_action lidAction = touch_lid_gate_step(&lidGate, lidClosed);
+                    unsigned visible = static_cast<unsigned>(n);
+                    if (lidClosed || lidGate.hidden) {
+                        static_assert(NVT_SLOTS <= 32, "lid tracking mask");
+                        uint32_t next = 0;
+                        visible = 0;
+                        for (int i = 0; i < n; ++i) {
+                            if (touch_lid_hide_id(&lidGate, lidClosed, out[i].tracking_id, &next)) continue;
+                            out[visible++] = out[i];
+                        }
+                        lidGate.hidden = next;
+                    }
                     if (lidAction == TouchLidPass) {
-                        native_touch_contacts = static_cast<uint32_t>(n);
-                        if (n > 0) {
+                        native_touch_contacts = visible;
+                        if (visible > 0) {
                             lastContact = mach_absolute_time();
                             dozeAsked = false;
                             native_touch_last_x = out[0].x;
                             native_touch_last_y = out[0].y;
                         }
-                        publish(static_cast<unsigned>(n), out);
+                        publish(visible, out);
                     } else if (lidAction == TouchLidRelease) {
                         native_touch_contacts = 0;
                         publish(0, out);
