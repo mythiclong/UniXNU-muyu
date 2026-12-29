@@ -266,10 +266,11 @@ evidence = [
 id = "audio"
 status = "planned"
 components = []
-paths = ["board.toml"]
+paths = ["board.toml", "tools/muyu-audio/**"]
 inputs = ["muyu: four AW88261 speaker amplifiers and stock routing information."]
 configuration = ["The ADT product node keeps the audio routing properties of the OS identity only."]
-procedure = ["Map the speaker routes and reset lines against the stock device tree before applying any amplifier settings."]
+procedure = ["Compare the default speaker route and corner control names with tools/muyu-audio/check_speakers.py using matching local ODM files.",
+             "Map the speaker routes and reset lines against the stock device tree before applying any amplifier settings."]
 findings = ["muyu: OS identity properties alone do not establish AW88261 or ADSP playback."]
 completion = ["Verify calibrated playback on each speaker and clean mute across sleep and wake."]
 limits = ["The speaker path is untested."]
