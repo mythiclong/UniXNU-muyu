@@ -72,7 +72,9 @@ static void stop(struct ieee80211_hw *hw, bool suspend) { (void)suspend; assert(
 static int add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif) { assert(hw == expected_hw && vif->type == NL80211_IFTYPE_STATION); interfaces++; return 0; }
 static void remove_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif) { (void)hw; (void)vif; assert(interfaces); interfaces--; }
 static void tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *control, struct sk_buff *skb) { (void)hw; (void)control; ieee80211_free_txskb(hw, skb); }
-static int config(struct ieee80211_hw *hw, u32 changed) { (void)hw; (void)changed; return 0; }
+static int config(struct ieee80211_hw *hw, int radio_idx, u32 changed) {
+  (void)hw; (void)radio_idx; (void)changed; return 0;
+}
 static void changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif, struct ieee80211_bss_conf *conf, u64 flags) { (void)hw; (void)vif; (void)conf; (void)flags; }
 static void filter(struct ieee80211_hw *hw, unsigned changed, unsigned *total, u64 multicast) { (void)hw; (void)changed; (void)multicast; *total = 0; }
 static void wake_tx(struct ieee80211_hw *hw, struct ieee80211_txq *txq) { (void)hw; (void)txq; }
@@ -137,11 +139,14 @@ static void join_completion_and_signal(void) {
   const struct nw_wifi_events callbacks = {.connect_done = joined, .link_update = signal_changed}; nw_wifi_set_events(&callbacks);
   const u8 name[] = "timeout", address[] = {2,3,4,5,6,7}, other[] = {2,3,4,5,6,8};
   assert(!nw_wifi_connect(name, sizeof(name) - 1, NULL, NULL, 0));
-  ticks += 29999; nw_mainline_run(); assert(join_waiting && !join_completions);
-  ticks++; nw_mainline_run(); assert(!join_waiting && join_completions == 1 && join_result == NW_RES_TIMEOUT && status.state == NW_STA_IDLE);
+  ticks += 29999; assert(nw_mainline_next_wait_ms(1000) == 1);
+  nw_mainline_run(); assert(join_waiting && !join_completions);
+  ticks++; assert(nw_mainline_next_wait_ms(1000) == 0);
+  nw_mainline_run(); assert(!join_waiting && join_completions == 1 && join_result == NW_RES_TIMEOUT && status.state == NW_STA_IDLE);
   nw_mainline_run(); assert(join_completions == 1);
   assert(!nw_wifi_connect(name, sizeof(name) - 1, NULL, NULL, 0)); nw_wifi_disconnect();
-  ticks += 30001; nw_mainline_run(); assert(!join_waiting && join_completions == 1);
+  ticks += 30001; assert(nw_mainline_request_wait_ms(1000) == 1000);
+  nw_mainline_run(); assert(!join_waiting && join_completions == 1);
   memzero_explicit(&ui, sizeof(ui)); status.state = NW_STA_AUTH;
   u8 bytes[256]; struct nw_control_builder builder; struct nw_control_view view;
   assert(!nw_control_begin(&builder, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_ASSOC_RESULT, 0, 1, 1, 0));
@@ -198,8 +203,11 @@ static void power_and_scan_ordering(struct net_device *dev) {
   assert(!scan_waiting && !ui.operation && scan_completions == 1);
   status.state = NW_STA_UP;
   assert(!nw_wifi_scan(NULL, 0) && scan_waiting);
+  assert(nw_mainline_request_wait_ms(12001) == 12000);
+  assert(nw_mainline_request_wait_ms(25) == 25);
   nw_mainline_run(); assert(status.state == NW_STA_UP);
-  ticks += 12001; nw_mainline_run();
+  ticks += 12001; assert(nw_mainline_request_wait_ms(1000) == 0);
+  nw_mainline_run(); assert(nw_mainline_request_wait_ms(1000) == 1000);
   assert(!scan_waiting && status.state == NW_STA_UP && scan_completions == 2);
   nw_wifi_disconnect(); assert(!nw_wifi_scan(NULL, 0) && ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
   nw_mainline_run(); assert(scan_completions == 3); /* Scan cannot replace a queued disconnect either. */

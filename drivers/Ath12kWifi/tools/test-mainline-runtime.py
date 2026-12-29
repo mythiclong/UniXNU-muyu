@@ -6,10 +6,11 @@ from pathlib import Path
 import shutil
 import shlex
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 root = Path(__file__).resolve().parents[1]
 out = root / "out/mainline-runtime-test"
-out.mkdir(exist_ok=True)
+out.mkdir(parents=True, exist_ok=True)
 (out / "report.json").unlink(missing_ok=True)
 subprocess.run(["bash", str(root / "tools/prepare.sh")], check=True)
 compiler = shutil.which("clang")
@@ -19,10 +20,23 @@ flags = ["-std=gnu11", "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-f
     "-Wno-incompatible-pointer-types", "-Wno-pointer-sign", "-Wno-macro-redefined", "-include", "lx_pci.h"]
 # The test is a host binary but the module sources must see the module's own
 # errno (lx.h declares its own loff_t, which glibc's sys/types.h collides with).
-# A one-file include shim in front of the host SDK forwards <errno.h> only.
-test_include = out / "include"
+# Separate host headers so a Linux string.h cannot shadow the Darwin SDK.
+test_include = out / ("include-linux" if sys.platform == "linux" else "include-host")
 test_include.mkdir(exist_ok=True)
 (test_include / "errno.h").write_text('#include "%s"\n' % (root / "shim/libc/errno.h"))
+link_gc = "-Wl,-dead_strip"
+if sys.platform == "linux":
+    # Avoid glibc's loff_t and handle cfg80211's empty match before passing
+    # pointers to glibc, whose memcmp requires non-null arguments even at n=0.
+    flags += ["-D_POSIX_C_SOURCE=200809L"]
+    (test_include / "string.h").write_text("""#pragma once
+#include_next <string.h>
+static inline int host_memcmp(const void *a, const void *b, size_t n) {
+    return n ? memcmp(a, b, n) : 0;
+}
+#define memcmp host_memcmp
+""")
+    link_gc = "-Wl,--gc-sections"
 flags += ["-I", str(test_include),
           "-isystem", subprocess.check_output([compiler, "-print-resource-dir"], text=True).strip() + "/include"]
 for directory in ("shim/include", "include", "src", "out/pinned", "out"):
@@ -61,7 +75,7 @@ def compile(job):
     identity.write_text(json.dumps({'command': command, 'object_sha256': hashlib.sha256(destination.read_bytes()).hexdigest(),
         'dependencies': {str(Path(name).absolute()): hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in names}}) + '\n')
 with ThreadPoolExecutor(8) as pool: list(pool.map(compile, jobs))
-result = subprocess.run([compiler, "-fsanitize=address,undefined", "-Wl,-dead_strip", *[str(p) for _, p, _ in jobs], "-o", str(out / "runtime-test")], capture_output=True, text=True)
+result = subprocess.run([compiler, "-fsanitize=address,undefined", link_gc, *[str(p) for _, p, _ in jobs], "-o", str(out / "runtime-test")], capture_output=True, text=True)
 if result.returncode: raise SystemExit(result.stderr)
 result = subprocess.run([str(out / "runtime-test")], capture_output=True, text=True, timeout=30,
     env={**__import__('os').environ, 'UBSAN_OPTIONS': 'halt_on_error=1'})
