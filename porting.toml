@@ -204,13 +204,15 @@ evidence = [
 id = "input"
 status = "device-verified"
 components = ["ShengHidInput", "ShengNovatekTouch", "QcomGeniSpi"]
-paths = ["drivers/NativeNovatekTouch/**", "package/TouchProbe.cpp", "package/HidInputProbe.cpp", "package/KeyboardProbe.cpp", "package/KeyboardCover.cpp", "package/KeyboardAuthFirmware.json", "package/UkeQteeAuth.inc", "scripts/gen-touch-firmware.py"]
-inputs = ["Novatek NT36532 (o82 firmware, csot and tm variants) over Qcom Geni SPI.",
+paths = ["drivers/NativeNovatekTouch/**", "package/TouchProbe.cpp", "package/HidInputProbe.cpp", "package/KeyboardProbe.cpp", "package/KeyboardCover.cpp", "package/KeyboardAuthFirmware.json", "package/UkeQteeAuth.inc", "scripts/gen-touch-firmware.py", "scripts/test-touch-firmware.py"]
+inputs = ["Novatek NT36532 (muyu o81 firmware, csot and tm variants) over Qcom Geni SPI.",
   "HID delivery through the workloop (NativeHidInput runAction on the touch thread)."]
 configuration = ["60x40 scan geometry; TLMM per-GPIO base 0x0f100000; poll mode frames flow after first valid frame type 4.",
   "Kernel arguments offline-hid-home=1 offline-hid-input=1 offline-key-events=1."]
 procedure = ["Boot with the touch diagnostics and read the UKE TCH counters."]
-findings = ["muyu: the o81 touch image, cmd-db rail lookup and QTEE devauth guard are specific to this setup. Validate native MT2 independently of the daily pointer path.",
+findings = ["muyu: MUYU_TOUCH_PANEL=csot or tm requires the selected o81 firmware at generation time. Host tests use synthetic inputs. File selection and length do not establish CSOT operation under macOS.",
+  "muyu: the host half-column step reaches the raw centroid on the first scan. The low-pass output enters the tested interval on the third scan with the same tracking ID.",
+  "muyu: the o81 touch image, cmd-db rail lookup and QTEE devauth guard are specific to this setup. Validate native MT2 independently of the daily pointer path.",
   "muyu 2026-12-28, Pass 2: operator verified cover input beyond seven minutes, immediate input after wake and reliable single-click with uke-mt2=0. Key-triggered wake and banner dismissal remain unresolved; compare kbd-diag=1 resume IRQ deltas with and without a key press before enabling a wake source.",
   "Full bring-up runs on device through stage 4: firmware download CRC-ok and scanning 60x40.",
   "The v3 argument set is sheng-fb-gpu=0 plus offline-legacy-base-present=1; the desktop-era fb-gpu=1 hangs identically."]

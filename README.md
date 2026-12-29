@@ -97,6 +97,39 @@ Place the three companion repositories side-by-side in one workspace:
 | `uefi-uke` | [yym108/uefi-uke](https://github.com/yym108/uefi-uke) | `muyu-slotb-boot` | BootShim, SPMI physical buttons (`KeypadDeviceLib`) & read-only UFS (`UkeUfsDxe`) |
 | `UniXNU` | [yym108/UniXNU](https://github.com/yym108/UniXNU) | `muyu-local` | Kernel build/prelink (`Xcode 27` `ld_prime` fixes), 56 GiB Data seed & `MuyuBoot` config discovery |
 
+### Touch panel selection · 触控面板选择
+
+先从原系统确认面板型号。小米平板 7 Pro 的固件目录可能同时包含两个版本。
+本地构建前设置 `MUYU_TOUCH_PANEL=csot`（华星）或 `MUYU_TOUCH_PANEL=tm`（天马）。
+明确指定后，生成脚本要求有对应的 245760 字节文件。文件名和大小无法验证固件内容。
+华星屏的 macOS 触控效果仍待实测。
+
+Identify the panel on the stock OS first. Both files can be present.
+Place your own matching `novatek_nt36532_o81_fw_<panel>.bin` under
+`.cache/firmware/novatek/` in the device build tree. For local build
+steps that call `scripts/gen-touch-firmware.py`, export one of the following.
+
+```sh
+# export MUYU_TOUCH_PANEL=csot  # CSOT
+# export MUYU_TOUCH_PANEL=tm  # Tianma
+```
+
+An explicit selection requires the matching 245760-byte file and cannot
+be combined with a positional path. It checks the filename and size only.
+Leaving the variable unset preserves the existing path override, Tianma
+default and empty-slot behavior. Keep firmware and generated C files out
+of Git. Run `python3 scripts/test-touch-firmware.py` with synthetic inputs
+on a host. CSOT touch on macOS still needs hardware testing.
+
+The independent touch-core test uses synthetic sensor frames. It checks
+the raw centroid and the filtered motion separately.
+
+```sh
+NVT=drivers/NativeNovatekTouch
+cc -std=c11 "$NVT/Test/touch-core.c" "$NVT/NvtTouchCore.c" -lm -o touch-core-test
+./touch-core-test
+```
+
 ### Host Requirements (macOS)
 
 Xcode, Python 3.12, LLVM/LLD, `dtc`, `mtools`, plus your own extracted `26C5035r` IPSW (`Mac17,11`), stock `muyu.dtb`, and device firmware (GPU, Tianma `o81` touch, WN8030 MCU & QTEE `devauth`, WCN7850 Wi-Fi). See [docs/MACOS-BUILD.md](docs/MACOS-BUILD.md) for host toolchain setup and [tools/muyu-dualboot/README.md](tools/muyu-dualboot/README.md) for the dual-boot & wireless update runbook.
