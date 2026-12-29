@@ -512,7 +512,9 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
         int est = (int)(((int64_t)s->raw_mah * 60) / (-s->current_ma));
         if (est > 0 && est < 6000) s->time_to_empty_min = est;
     }
-    if (s->time_to_full_min < 0 && s->charging && s->full_mah > s->raw_mah && s->current_ma > 50) {
+    /* raw_mah is zero both for an empty pack and for a missing counter. */
+    if (s->time_to_full_min < 0 && s->charging && HAS(BmCharge) &&
+        s->full_mah > s->raw_mah && s->current_ma > 50) {
         int est = (int)(((int64_t)(s->full_mah - s->raw_mah) * 60) / s->current_ma);
         if (est > 0 && est < 6000) s->time_to_full_min = est;
     }
