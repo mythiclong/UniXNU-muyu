@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // See NvtTouchCore.h and NOTICE. Simplified finger-only reimplementation.
+// Modified for muyu to keep simultaneous tracking IDs unique at slot capacity.
 #include "NvtTouchCore.h"
 #include <string.h>
 
@@ -51,13 +52,16 @@ void nvt_touch_reset(struct nvt_touch_core *core) {
 // The lowest identifier no active slot holds, 1..NVT_SLOTS. The identifier is the contact's path index upstream, and backboardd drops
 // every path whose index reaches its path limit (int-267: after about 33 strokes no touch reached SpringBoard), so identifiers are
 // reused once their finger is up instead of counting up for the whole boot.
-static int free_tracking_id(const struct nvt_touch_core *core) {
+static int free_tracking_id(const struct nvt_touch_core *core, int previous) {
     for (int id=1;id<=NVT_SLOTS;++id) {
+        if (id == previous) continue;  // Prefer a fresh ID for a new touch.
         int taken=0;
         for (int s=0;s<NVT_SLOTS && !taken;++s) taken=core->slots[s].active && core->slots[s].tracking_id==id;
         if (!taken) return id;
     }
-    return NVT_SLOTS;
+    // The target slot is still inactive. At most NVT_SLOTS-1 IDs are in
+    // use, so the only remaining possibility is its own previous ID.
+    return previous;
 }
 
 // Smoothing factor (1/65536) of a first-order low-pass filter with this cutoff, sampled once a frame: w / (1 + w), w = 2 pi fc / rate.
@@ -303,8 +307,10 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, unsign
         // Starting a contact needs the down threshold, keeping one only the up threshold.
         int x=(int)((b->sum_col + b->sum_w/2) / b->sum_w);
         int y=(int)((b->sum_row + b->sum_w/2) / b->sum_w);
-        if (x<0) x=0; if (x>NVT_LONG_AXIS_MAX-1) x=NVT_LONG_AXIS_MAX-1;
-        if (y<0) y=0; if (y>NVT_SHORT_AXIS_MAX-1) y=NVT_SHORT_AXIS_MAX-1;
+        if (x<0) x=0;
+        if (x>NVT_LONG_AXIS_MAX-1) x=NVT_LONG_AXIS_MAX-1;
+        if (y<0) y=0;
+        if (y>NVT_SHORT_AXIS_MAX-1) y=NVT_SHORT_AXIS_MAX-1;
         x=nvt_touch_map_edge_axis(x,NVT_LONG_AXIS_MAX,0);
         y=nvt_touch_map_edge_axis(y,NVT_SHORT_AXIS_MAX,1);
         if (b->area>=NVT_PALM_MIN_NODES) {palms[npalms][0]=x;palms[npalms][1]=y;++npalms;continue;}   // palm-sized, not reported
@@ -358,7 +364,8 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, unsign
         if (used_contact[c] || found[c].peak<NVT_DOWN_THRESHOLD) continue;
         for (int s=0;s<NVT_SLOTS;++s) {
             if (core->slots[s].active) continue;
-            core->slots[s].active=1;core->slots[s].tracking_id=free_tracking_id(core);core->slots[s].age=1;core->slots[s].missed=0;
+            core->slots[s].tracking_id=free_tracking_id(core, core->slots[s].tracking_id);
+            core->slots[s].active=1;core->slots[s].age=1;core->slots[s].missed=0;
             core->slots[s].x=found[c].x;core->slots[s].y=found[c].y;
             core->slots[s].rx=found[c].x;core->slots[s].ry=found[c].y;
             core->slots[s].fx=(long)found[c].x*16;core->slots[s].fy=(long)found[c].y*16;core->slots[s].vx=core->slots[s].vy=0;

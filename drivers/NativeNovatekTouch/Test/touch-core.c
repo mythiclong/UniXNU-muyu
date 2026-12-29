@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Modified for the muyu host tests to check raw and filtered motion separately.
+// Modified for the muyu host tests to check filtered motion and tracking IDs at capacity.
 #include "../NvtTouchCore.h"
 #include <assert.h>
 #include <math.h>
@@ -27,6 +27,46 @@ static void settle(void){
 }
 static int feed(int16_t *m,struct nvt_contact *out,int max){return nvt_touch_process(&core,m,4,out,max);}
 
+// Exercise the core's 12 slots before any downstream HID report limit.
+static int grid(int omit, struct nvt_contact *out) {
+    int16_t scan[NVT_NODES];
+    base_frame(scan, 0);
+    for (int i = 0; i < NVT_SLOTS; ++i)
+        if (i != omit) blob(scan, 5 + 14 * (i / 4), 6 + 15 * (i % 4), 900, 1.2);
+    return feed(scan, out, NVT_SLOTS);
+}
+
+static void full_slot_turnover(void) {
+    struct nvt_contact contacts[NVT_SLOTS];
+    int16_t reference[NVT_NODES];
+    for (int omit = 0; omit < NVT_SLOTS; ++omit) {
+        int original[NVT_SLOTS] = {0};
+        nvt_touch_reset(&core);
+        base_frame(reference, 0);
+        assert(nvt_touch_process(&core, reference, 2, contacts, NVT_SLOTS) == -1);
+        assert(grid(-1, contacts) == 0);
+        assert(grid(-1, contacts) == NVT_SLOTS);
+        for (int i = 0; i < NVT_SLOTS; ++i) {
+            int slot = contacts[i].slot;
+            assert(slot >= 0 && slot < NVT_SLOTS && !original[slot]);
+            original[slot] = contacts[i].tracking_id;
+        }
+        for (int i = 0; i < NVT_HOLD_FRAMES; ++i)
+            assert(grid(omit, contacts) == NVT_SLOTS);
+        assert(grid(omit, contacts) == NVT_SLOTS - 1);
+        assert(grid(-1, contacts) == NVT_SLOTS - 1); // replacement still debouncing
+        assert(grid(-1, contacts) == NVT_SLOTS);
+        int seen[NVT_SLOTS + 1] = {0};
+        for (int i = 0; i < NVT_SLOTS; ++i) {
+            int slot = contacts[i].slot, id = contacts[i].tracking_id;
+            assert(id >= 1 && id <= NVT_SLOTS && !seen[id]);
+            seen[id] = 1;
+            // All other tracks survived, so only the released ID was available.
+            assert(slot >= 0 && slot < NVT_SLOTS && original[slot] == id);
+        }
+    }
+}
+
 int main(void){
     // Startup baseline: -1 for 72 frames, then a quiet frame yields no contacts.
     settle();
@@ -43,7 +83,8 @@ int main(void){
         if(frame==0)assert(n==0);
         else{assert(n==1);assert(abs(c[0].x-nvt_touch_column_center(30)*NVT_SUPER_RESOLUTION)<120);
             assert(abs(c[0].y-nvt_touch_row_center(20)*NVT_SUPER_RESOLUTION)<120);
-            if(!id)id=c[0].tracking_id;assert(c[0].tracking_id==id&&c[0].slot>=0);}
+            if(!id)id=c[0].tracking_id;
+            assert(c[0].tracking_id==id&&c[0].slot>=0);}
     }
     // The raw centroid moves immediately. The low-pass output follows over several scans.
     int lo=nvt_touch_column_center(30)*NVT_SUPER_RESOLUTION,hi=nvt_touch_column_center(31)*NVT_SUPER_RESOLUTION;
@@ -94,6 +135,7 @@ int main(void){
     assert(nvt_touch_map_edge_axis(NVT_LONG_AXIS_MAX-1,NVT_LONG_AXIS_MAX,0)>NVT_LONG_AXIS_MAX-600);
     // A baseline frame of type 2 sets the reference immediately.
     nvt_touch_reset(&core);base_frame(f,0);assert(nvt_touch_process(&core,f,2,c,12)==-1&&core.have_reference);
+    full_slot_turnover();
     puts("PASS: NvtTouchCore baseline median, thresholds, centroid, tracking ids, palm/limit/edge rules; synthetic frames, no hardware");
     return 0;
 }
