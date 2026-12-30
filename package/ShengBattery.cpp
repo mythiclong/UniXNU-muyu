@@ -65,6 +65,8 @@ extern "C" {volatile uint32_t native_battery_dispatch[6];}
 // suspended (each with bit +8 set when read), [14] limit sets | tries << 8 | port type << 16, [15] last limit result
 extern "C" {volatile int32_t native_charger_stats[16];}
 extern "C" {volatile int32_t native_charger_auth_stats[32];}
+// Fast-charge policy, UCSI active, OTG, connector status (-1 unavailable), FFC, APDO watts.
+extern "C" {volatile int32_t native_charge_port_stats[6];}
 
 namespace {
 constexpr uint32_t kRequestMs = 2000, kUcsiTimeoutMs = 5000, kRefreshMs = 60000, kRetryMs = 5000, kSlowEvery = 10, kRing = 16, kMessage = 560;
@@ -128,6 +130,10 @@ class ShengBattery : public IOPMPowerSource {
     uint8_t ucsiOut[QCOM_UCSI_MAX_MESSAGE];
     uint32_t ucsiPending = 0, ucsiResponse = 0;
     unsigned ucsiRetries = 0, ucsiRestarts = 0;
+    // Use the same PMIC GLINK codec in charge-only mode without calling
+    // DWC3 role, PHY or VBUS hooks when the USB controller is disabled.
+    bool usbOtg = false;
+    QcomUcsi chargePort{};
     bool ucsiActive = false;
     bool ucsiNotifyPending = false;
     int usbOnline = -1;
@@ -144,7 +150,7 @@ class ShengBattery : public IOPMPowerSource {
     bool wasUp = false, published = false;
     uint32_t transportGeneration = 0;
     uint32_t refreshes = 0, messageLogs = 0;
-    uint32_t sdpLimit = 900000u;
+    uint32_t sdpLimit = 0;
     uint8_t fastchgEnabled = 1;
     uint32_t cableGeneration = 0;
     bool cableKnown = false, usbDisconnected = false;
@@ -153,9 +159,25 @@ class ShengBattery : public IOPMPowerSource {
     ShengChargeAuth auth;
     ShengAdspChannel *channel = nullptr;
 
-    bool observeCable() {
+    void startUcsi() {
+        if (ucsiActive) sheng_charge_auth_reconnect(&auth, chargeNowMs());
+        ucsiActive = true;
+        cableKnown = false;
+        sendUcsi(usbOtg ? qcom_ucsi_start(ucsiOut) : ucsi_start(&chargePort, ucsiOut));
+    }
+
+    bool connection(uint32_t &generation, uint32_t &status) const {
+        if (!ucsiActive) return false;
+        if (usbOtg) return qcom_ucsi_connection(&generation, &status);
+        if (chargePort.state != kUcsiReady || !chargePort.status_valid) return false;
+        generation = chargePort.connection_generation;
+        status = chargePort.status;
+        return true;
+    }
+
+    void observeCable() {
         uint32_t generation = 0, status = 0;
-        if (!ucsiActive || !qcom_ucsi_connection(&generation, &status)) return false;
+        if (!connection(generation, status)) return;
         const uint64_t now = chargeNowMs();
         if (!cableKnown || generation != cableGeneration) {
             cableKnown = true; cableGeneration = generation; usbDisconnected = false;
@@ -166,7 +188,6 @@ class ShengBattery : public IOPMPowerSource {
         const int connected = ((status >> 19) & 1) && !usbDisconnected;
         const int pd_sink = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);
         sheng_charge_auth_observe(&auth, connected, pd_sink ? 6 : 5, now);
-        return true;
     }
 
     static void authAction(OSObject *owner, IOTimerEventSource *) {
@@ -178,7 +199,7 @@ class ShengBattery : public IOPMPowerSource {
 
     void updateUsbRole() {
         uint32_t generation, status;
-        if (!ucsiActive || !qcom_ucsi_connection(&generation, &status)) return;
+        if (!usbOtg || !connection(generation, status)) return;
         if (!(status & (1u << 19))) {
             ccGeneration = 0;
             ccLane = -1;
@@ -228,7 +249,10 @@ class ShengBattery : public IOPMPowerSource {
         ccGeneration = ccRequestGeneration = 0;
         ccPending = false;
         ccLane = -1;
-        qcom_ucsi_stop();
+        if (usbOtg) qcom_ucsi_stop();
+        else chargePort = {};
+        cableKnown = false;
+        sheng_charge_auth_reconnect(&auth, chargeNowMs());
     }
 
     void sendUcsi(uint32_t bytes) {
@@ -251,7 +275,7 @@ class ShengBattery : public IOPMPowerSource {
             ucsiResponse = ucsi_get32(ucsiOut + 8);
             ucsiPending = ucsiRetries = 0;
             ucsiTimer->setTimeoutMS(kUcsiTimeoutMs);
-        } else if (qcom_ucsi_polling()) {
+        } else if (usbOtg ? qcom_ucsi_polling() : chargePort.polling) {
             ucsiTimer->setTimeoutMS(kUcsiPollMs);
         }
     }
@@ -265,13 +289,16 @@ class ShengBattery : public IOPMPowerSource {
                 printf("[usb otg] UCSI response timed out, restarting (%u/3)\n", self->ucsiRestarts);
                 self->ucsiResponse = self->ucsiPending = self->ucsiRetries = 0;
                 self->ucsiNotifyPending = false;
-                self->sendUcsi(qcom_ucsi_start(self->ucsiOut));
+                self->startUcsi();
                 return;
             }
             printf("[usb otg] UCSI response timed out\n");
             self->stopUcsi();
         } else {
-            self->sendUcsi(self->ucsiPending ? self->ucsiPending : qcom_ucsi_tick(self->ucsiOut));
+            uint32_t bytes = self->ucsiPending;
+            if (!bytes) bytes = self->usbOtg ? qcom_ucsi_tick(self->ucsiOut) : ucsi_tick(&self->chargePort, self->ucsiOut);
+            if (!self->usbOtg && self->chargePort.state == kUcsiFailed) self->stopUcsi();
+            else self->sendUcsi(bytes);
         }
     }
 
@@ -417,9 +444,11 @@ class ShengBattery : public IOPMPowerSource {
         uint32_t n = sheng_battmgr_next(&bm, out);
         if (!n) {
             if (auth.state == ChargeHostRole) {
-                auth.host_ready = qcom_ucsi_data_host ? qcom_ucsi_data_host() : -95;
-                if (!auth.host_ready && ucsiActive && !ucsiPending && !ucsiResponse && qcom_ucsi_request_data_host)
-                    sendUcsi(qcom_ucsi_request_data_host(ucsiOut));
+                auth.host_ready = usbOtg ? (qcom_ucsi_data_host ? qcom_ucsi_data_host() : -95) : ucsi_data_host(&chargePort);
+                if (!auth.host_ready && ucsiActive && !ucsiPending && !ucsiResponse) {
+                    if (!usbOtg) sendUcsi(ucsi_request_data_host(&chargePort, ucsiOut));
+                    else if (qcom_ucsi_request_data_host) sendUcsi(qcom_ucsi_request_data_host(ucsiOut));
+                }
             }
             n = sheng_charge_auth_next(&auth, chargeNowMs(), out);
         }
@@ -489,7 +518,7 @@ class ShengBattery : public IOPMPowerSource {
         OSSafeReleaseNULL(symbol);
     }
     void recordRaw() {
-        if (ucsiTimer && ((bm.valid >> BmUsbOnline) & 1) && usbOnline != bm.value[BmUsbOnline]) {
+        if (usbOtg && ucsiTimer && ((bm.valid >> BmUsbOnline) & 1) && usbOnline != bm.value[BmUsbOnline]) {
             usbOnline = bm.value[BmUsbOnline];
             qcom_dwc3_vbus(usbOnline);
         }
@@ -509,6 +538,8 @@ class ShengBattery : public IOPMPowerSource {
         native_charger_stats[13] = flags;
         native_charger_stats[14] = (int32_t)(bm.limit_sets | ((uint32_t)bm.limit_tries << 8) | ((uint32_t)(bm.limit_port & 0xff) << 16));
         native_charger_stats[15] = bm.limit_result;
+        native_charge_port_stats[4] = (bm.valid >> BmFastchgMode) & 1 ? bm.value[BmFastchgMode] : -1;
+        native_charge_port_stats[5] = (bm.valid >> BmApdoMax) & 1 ? bm.value[BmApdoMax] : -1;
     }
     void publish() {
         constexpr uint64_t required = (UINT64_C(1) << BmStatus) | (UINT64_C(1) << BmPresent) | (UINT64_C(1) << BmCapacity) |
@@ -739,6 +770,11 @@ class ShengBattery : public IOPMPowerSource {
         native_battery_stats[8] = (int32_t)(bm.timeouts | bm.errors << 16);
         native_battery_stats[9] = (int32_t)bm.notifications;
         native_battery_stats[14] = (native_battery_stats[14] & 0xffff) | (int32_t)(bm.ignored << 16);
+        uint32_t generation, status;
+        native_charge_port_stats[0] = fastchgEnabled;
+        native_charge_port_stats[1] = ucsiActive;
+        native_charge_port_stats[2] = usbOtg;
+        native_charge_port_stats[3] = connection(generation, status) ? (int32_t)status : -1;
         native_charger_auth_stats[0] = (int32_t)auth.state;
         native_charger_auth_stats[1] = (int32_t)auth.generation;
         native_charger_auth_stats[2] = auth.result;
@@ -759,13 +795,9 @@ class ShengBattery : public IOPMPowerSource {
     void handle(int result) {
         if (result == BmCycleDone) {
             publish();
-            if (!observeCable() && ((bm.valid >> BmUsbOnline) & 1)) {
-                int type = (bm.valid >> BmUsbAdapter) & 1 ? bm.value[BmUsbAdapter] : 0;
-                if (!type && ((bm.valid >> BmUsbType) & 1)) type = bm.value[BmUsbType];
-                if (type < 6 && ((bm.valid >> BmRealType) & 1) && bm.value[BmRealType] >= 6 && bm.value[BmRealType] <= 8)
-                    type = bm.value[BmRealType];
-                sheng_charge_auth_observe(&auth, bm.value[BmUsbOnline], type, chargeNowMs());
-            }
+            // Only a confirmed UCSI PD sink can enter MiPPS. Board real_type
+            // 6..8 means CDP/ACA/Type-C, unlike USB_TYPE_PD/DRP/PPS.
+            observeCable();
         }
         updateUsbRole();
         pump();
@@ -817,10 +849,7 @@ class ShengBattery : public IOPMPowerSource {
                     sheng_battmgr_refresh(&self->bm, 1);
                     self->refresh->setTimeoutMS(kRefreshMs);
                 }
-                if (self->ucsiTimer) {
-                    self->ucsiActive = true;
-                    self->sendUcsi(qcom_ucsi_start(self->ucsiOut));
-                }
+                if (self->ucsiTimer) self->startUcsi();
                 if (self->altModeTimer) self->sendAltMode(UkeDpAltMode::Command::EnableNotifications);
             }
             self->wasUp = up;
@@ -888,10 +917,12 @@ class ShengBattery : public IOPMPowerSource {
                     }
                     self->ucsiTimer->cancelTimeout();
                     self->ucsiResponse = 0;
-                    self->sendUcsi(qcom_ucsi_receive(data, length, self->ucsiOut));
+                    self->sendUcsi(self->usbOtg ? qcom_ucsi_receive(data, length, self->ucsiOut) :
+                                   ucsi_receive(&self->chargePort, data, length, self->ucsiOut));
                     self->updateUsbRole();
                     self->observeCable();
                     self->pump();
+                    self->counters();
                 }
                 continue;
             }
@@ -1007,7 +1038,7 @@ public:
         sheng_battmgr_init(&bm);
         unsigned ma = 0, fc = 1;
         if (PE_parse_boot_argn("sheng-usb-sdp-ma", &ma, sizeof ma))
-            bm.sdp_limit_ua = ma > 3000u ? 3000000u : ma * 1000u;
+            bm.sdp_limit_ua = ma > 900u ? 900000u : ma * 1000u;
         if (PE_parse_boot_argn("uke-fastchg", &fc, sizeof fc))
             bm.fastchg_enabled = fc != 0 ? 1 : 0;
         sdpLimit = bm.sdp_limit_ua;
@@ -1023,11 +1054,12 @@ public:
             loop->addEventSource(inbox) != kIOReturnSuccess || loop->addEventSource(request) != kIOReturnSuccess ||
             loop->addEventSource(refresh) != kIOReturnSuccess || loop->addEventSource(authTimer) != kIOReturnSuccess)
             return false;
-        if (uke_usb_otg_enabled()) {
+        usbOtg = uke_usb_otg_enabled();
+        if (usbOtg || fastchgEnabled) {
             ucsiTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::ucsiAction);
             if (ucsiTimer && loop->addEventSource(ucsiTimer) != kIOReturnSuccess) OSSafeReleaseNULL(ucsiTimer);
             if (!ucsiTimer) printf("[usb otg] UCSI timer unavailable\n");
-            if (ucsiTimer) {
+            if (usbOtg && ucsiTimer) {
                 ccTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::ccAction);
                 if (ccTimer && loop->addEventSource(ccTimer) != kIOReturnSuccess) OSSafeReleaseNULL(ccTimer);
             }

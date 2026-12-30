@@ -2,7 +2,7 @@
 /* PMIC GLINK battery & 45W fast-charger codec for Xiaomi Pad 7 (uke / SM7675).
  * Property IDs verified against stock uke qti_battery_charger.ko.
  * Supports QC2.0 / QC3.0 / QC3+ / PD2.0 / PD3.0 / PD PPS / MI FC2.0 telemetry
- * and safe input-current / thermal-level / PD-verification control. */
+ * and an optional lower SDP input-current ceiling. */
 #ifndef SHENG_BATTMGR_H
 #define SHENG_BATTMGR_H
 #include <stdint.h>
@@ -71,8 +71,8 @@ typedef struct {
     int last_timeout;             /* the field the last timeout skipped, -1 none */
     uint8_t poisoned, notification_pending;
 
-    /* Active 45W charger control state (OP_USB_SET / OP_BATTERY_SET / OP_BOARD_SET) */
-    uint32_t sdp_limit_ua;        /* USB SDP input current limit (default 900 mA) */
+    /* Optional SDP current ceiling (OP_USB_SET) */
+    uint32_t sdp_limit_ua;        /* 0 keeps the firmware limit */
     uint8_t fastchg_enabled;      /* 1: enable active fast-charge unlock (default 1) */
     int32_t limit_port;           /* last observed usb_type for retry budgeting */
     uint32_t set_opcode;          /* pending SET opcode (0 = none) */
@@ -80,11 +80,6 @@ typedef struct {
     uint32_t set_value;           /* pending SET value */
     uint8_t set_in_flight;        /* 1 while awaiting SET response */
     uint8_t limit_tries;          /* USB ICL retries for current plug */
-    uint8_t thermal_tries;        /* thermal_level=0 retries for current plug */
-    uint8_t suspend_tries;        /* input_suspend=0 retries for current plug */
-    uint8_t authentic_tries;      /* authentic=1 retries for ADSP fast-charge unlock */
-    uint8_t bap_tries;            /* bap_match=1 retries for ADSP fast-charge unlock */
-    uint8_t pd_verify_tries;      /* pd_verifed=1 retries for current plug */
     uint32_t limit_sets;          /* total successful SETs */
     int32_t limit_result;         /* last SET result code */
 } ShengBattmgr;

@@ -97,7 +97,7 @@ void sheng_battmgr_init(ShengBattmgr *b)
     for (unsigned i = 0; i < sizeof *b; ++i) ((uint8_t *)b)[i] = 0;
     b->cursor = NO_CYCLE;
     b->last_timeout = -1;
-    b->sdp_limit_ua = 900000u;  /* 900 mA USB3 SDP default */
+    b->sdp_limit_ua = 0;  /* firmware owns ICL unless an explicit lower ceiling is requested */
     b->fastchg_enabled = 1;
     b->limit_port = -1;
 }
@@ -148,93 +148,25 @@ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
     skip_to_wanted(b);
 }
 
-/* Decide whether any safe active charger control SET is needed after a refresh cycle:
- * 1) Unsuspend input if plugged in and suspended;
- * 2) Clear thermal throttling (thermal_level=0) when battery temp < 40 C;
- * 3) Set USB input current limit (SDP=900mA, CDP=1500mA, fast chargers up to port max);
- * 4) Unlock MI FC2.0 PD verification (pd_verifed=1) for Xiaomi SVID (0x2717) / PPS adapters. */
+/* USB_CURRENT_MAX describes the port. Keep the effective battery and
+ * thermal limits under firmware control. Never raise ICL, clear suspend
+ * or throttling, or manufacture battery authentication. */
 static void check_charger_control(ShengBattmgr *b)
 {
-#define HAS(f) ((b->valid >> (f)) & 1u)
-#define V(f) (b->value[(f)])
-    const int online = HAS(BmUsbOnline) && V(BmUsbOnline) != 0;
-    const int port = online && HAS(BmUsbType) ? V(BmUsbType) : -1;
-    if (!online) {
-        b->limit_port = -1;
-        b->limit_tries = b->thermal_tries = b->suspend_tries = b->pd_verify_tries = 0;
-        b->authentic_tries = b->bap_tries = 0;
-        return;
-    }
+    const uint64_t required = (UINT64_C(1) << BmUsbOnline) | (UINT64_C(1) << BmUsbType);
+    const int port = (b->valid & required) == required && b->value[BmUsbOnline] == 1
+                     ? b->value[BmUsbType] : -1;
     if (port != b->limit_port) {
         b->limit_port = port;
         b->limit_tries = 0;
-        b->pd_verify_tries = 0;
-        b->authentic_tries = 0;
-        b->bap_tries = 0;
     }
-    if (!b->fastchg_enabled || b->set_opcode) return;
-
-    /* 0. Re-assert Xiaomi stock battery authentication & BAP match (ADSP resets authentic=0 after init/plug) */
-    if (HAS(BmAuthentic) && V(BmAuthentic) == 0 && b->authentic_tries < 5) {
-        b->set_opcode = SHENG_BATTMGR_OP_BOARD_SET;
-        b->set_property = 0x04u; /* XM_PROP_AUTHENTIC */
-        b->set_value = 1u;
-        b->authentic_tries++;
-        return;
-    }
-    if (HAS(BmBapMatch) && V(BmBapMatch) == 0 && b->bap_tries < 3) {
-        b->set_opcode = SHENG_BATTMGR_OP_BOARD_SET;
-        b->set_property = 0x05u; /* XM_PROP_BAP_MATCH */
-        b->set_value = 1u;
-        b->bap_tries++;
-        return;
-    }
-
-    /* 1. Clear accidental input_suspend when external power is connected */
-    if (HAS(BmInputSuspend) && V(BmInputSuspend) != 0 && b->suspend_tries < 2) {
-        b->set_opcode = SHENG_BATTMGR_OP_BOARD_SET;
-        b->set_property = 0x35u;
-        b->set_value = 0u;
-        b->suspend_tries++;
-        return;
-    }
-
-    /* 2. Clear thermal throttling level when battery temperature is safe (< 40.00 C) */
-    const int temp_safe = !HAS(BmTemperature) || (V(BmTemperature) >= 0 && V(BmTemperature) < 4000);
-    if (HAS(BmThermalLevel) && V(BmThermalLevel) > 0 && temp_safe && b->thermal_tries < 3) {
-        b->set_opcode = SHENG_BATTMGR_OP_BATTERY_SET;
-        b->set_property = 10u; /* BATT_THERMAL_LEVEL */
-        b->set_value = 0u;
-        b->thermal_tries++;
-        return;
-    }
-
-    /* 3. Input current limit: NEVER lower below current firmware limit.
-     * For SDP (< 900 mA @ 5V) raise to sdp_limit_ua; for fast chargers / PD / QC
-     * raise up to reported usb_max (capped at 5 A). */
-    if (b->limit_tries < 3) {
-        const int vmax_mv = HAS(BmUsbVoltageMax) ? V(BmUsbVoltageMax) / 1000 : 5000;
-        const int cur_lim = HAS(BmUsbLimit) ? V(BmUsbLimit) : 0;
-        uint32_t want = 0;
-        if (HAS(BmUsbMax) && V(BmUsbMax) >= 1500000) {
-            want = (uint32_t)V(BmUsbMax);
-            if (want > 5000000u) want = 5000000u;
-        } else if (vmax_mv <= 5500 && port == 1) {
-            want = b->sdp_limit_ua;
-        }
-        if (want && (int32_t)want > cur_lim + 100000) {
-            b->set_opcode = SHENG_BATTMGR_OP_USB_SET;
-            b->set_property = 5u; /* USB_INPUT_CURR_LIMIT */
-            b->set_value = want;
-            b->limit_tries++;
-            return;
-        }
-    }
-
-    /* 4. MI FC2.0 PD verification is now driven cryptographically by ShengChargeAuth.c
-     * (UCSI DR_Swap to host role -> SVID 0x2717 -> UVDM HMAC-SHA256 -> XM_PROP_PD_VERIFED). */
-#undef HAS
-#undef V
+    if (port != 1 || !b->fastchg_enabled || !b->sdp_limit_ua || b->limit_tries >= 3 ||
+        b->set_opcode || !(b->valid & (UINT64_C(1) << BmUsbLimit)) ||
+        b->value[BmUsbLimit] <= 0 || (uint32_t)b->value[BmUsbLimit] <= b->sdp_limit_ua) return;
+    b->set_opcode = SHENG_BATTMGR_OP_USB_SET;
+    b->set_property = 5u;
+    b->set_value = b->sdp_limit_ua;
+    ++b->limit_tries;
 }
 
 uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES])

@@ -25,11 +25,13 @@
 extern "C" {
 #include "GeniI2c.h"
 #include "Wn8030.h"
-#include <QcomRpmh.h>
+#include "QcomRpmh.h"
 #include "TouchBoard.h"
 }
 
 extern kmod_info_t g_kernel_kmod_info;
+extern "C" void uke_sleep_keyboard(unsigned);
+extern "C" IOLock *muyu_rpmh_tcs_lock(void) __attribute__((weak_import));
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" void sheng_keyboard_cover_static_init(void) __asm__("__GLOBAL__sub_I_KeyboardCover.cpp");
 extern "C" IOService *sheng_keyboard_cover_allocate(void);
@@ -65,7 +67,7 @@ extern "C" {volatile int32_t native_keyboard_touch_range[4] = {-1, -1, -1, -1};}
 
 namespace {
 constexpr uint64_t kSe = 0xa8c000, kRsc = 0x17a20000, kCmdDb = 0x81c60000;
-constexpr uint32_t kCmdDbSize = 0x20000, kRscTcs = 0xd00;
+constexpr uint32_t kCmdDbSize = 0xc000, kRscTcs = 0xd00;
 // Uke drv@2 channel@0 has active TCS 0..2, sleep 3..4 and wake 5..6.
 // The remote-processor driver uses active TCS 1 and USB uses active TCS 2.
 constexpr unsigned kActiveTcs = 0, kFirstWakeTcs = 5, kWakeTcsCount = 2;
@@ -129,7 +131,8 @@ struct Keyboard {
     uint64_t hallPoll, hidRetry, clamshellRetryAt;
     uint64_t diagnosticDue;
     uint32_t diagnosticEmpty, diagnosticBad, diagnosticKinds[4], sleepIrqs;
-    bool diagnostic;
+    bool diagnostic, interruptsSetup, wakeProgrammed, resuming, running, pendingPower;
+    IONotifier *sleepInterest;
     KeyboardTelemetry telemetry;
     KeyboardAuth authentication;
 
@@ -185,6 +188,7 @@ bool mainCommandActive() {return rd32(gKb->se.va, 0x40) & 1u;}
 
 template <typename Start> int transfer(Start start, uint32_t bytes) {
     Keyboard *kb = gKb;
+    if (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE)) return GeniFailed;
     const uint32_t ms = 10 + bytes * 9 * 2 / kBusKHz;
     // CMD_DONE can precede the clearing of M_CMD_ACTIVE. Starting a new
     // transaction during that interval raises CMD_OVERRUN.
@@ -276,7 +280,7 @@ void invalidateOutput() {
 
 bool setupPins() {
     for (unsigned i = 0; i < sizeof kPins / sizeof *kPins; ++i)
-        if (!mapRegion(TB_TLMM_BASE + tb_tlmm_ctl(kPins[i]), 0x1000, gKb->pin[i])) return fail(1, (int32_t)kPins[i]);
+        if (!gKb->pin[i].va && !mapRegion(TB_TLMM_BASE + tb_tlmm_ctl(kPins[i]), 0x1000, gKb->pin[i])) return fail(1, (int32_t)kPins[i]);
     wr32(pin(PinIrq), kIntrCfg, rd32(pin(PinIrq), kIntrCfg) & ~kIntrEnable);
     setOutput(PinReset, true); wr32(pin(PinReset), kCtl, 1u << 9);            // released, no pull, 2 mA
     setControllerAwake(false); wr32(pin(PinSleep), kCtl, 1u << 9 | 1u);      // asleep: raw low, pull-down
@@ -338,16 +342,31 @@ bool setupRails() {
         return fail(2, 0x200);
     const QcomRscLayout layout = qcom_rsc_layout(id);
     const uint32_t base = kRscTcs + kActiveTcs * layout.tcs_stride;
-    constexpr uint32_t kCmdComplete = (1u << 8) | (1u << 16), kCmdStatus = 0x40, kTriggered = 1u << 24;
+    // WCN and audio also use active TCS 0. The hardware keeps TRIGGER set
+    // after completion. Use the board RPMh helper to clear TRIGGER before
+    // ENABLE on reuse, including when the previous client was WCN.
+    struct VoteGuard {
+        IOLock *lock;
+        ~VoteGuard() {if (lock) IOLockUnlock(lock);}
+    } guard{muyu_rpmh_tcs_lock ? muyu_rpmh_tcs_lock() : nullptr};
+    if (muyu_rpmh_tcs_lock && !guard.lock) return fail(2, -12);
+    if (guard.lock) IOLockLock(guard.lock);
+    constexpr uint32_t kCmdComplete = (1u << 8) | (1u << 16);
     for (unsigned rail = 0; rail < 2; ++rail) {
-        if (!rd32(rsc.va, base + layout.status) || (rd32(rsc.va, base + layout.control) & kTriggered) ||
-            rd32(rsc.va, base + layout.cmd_enable)) return fail(2, 0x300 + (int32_t)rail);
-        QcomRpmhWrite writes[16];
-        const unsigned n = qcom_rpmh_active_request(&layout, kActiveTcs, addresses[rail], values[rail], 3, writes, 16);
-        for (unsigned i = 0; i < n; ++i) wr32(rsc.va, kRscTcs + writes[i].offset, writes[i].value);
+        if (!rd32(rsc.va, base + layout.status)) return fail(2, 0x300 + (int32_t)rail);
+        QcomRpmhWrite writes[20];
+        const unsigned n = qcom_rpmh_active_request(&layout, kActiveTcs, addresses[rail], values[rail], 3, 1, writes, 20);
+        if (!n) return fail(2, 0x302);
+        for (unsigned i = 0; i < n; ++i) {
+            const auto &w = writes[i];
+            const uint32_t offset = kRscTcs + w.offset;
+            const uint32_t value = w.mask == QCOM_RPMH_WHOLE_WORD ? w.value :
+                (rd32(rsc.va, offset) & ~w.mask) | (w.value & w.mask);
+            wr32(rsc.va, offset, value);
+        }
         int error = 0;
         for (unsigned i = 0; i < 3; ++i) {
-            const uint32_t status = base + kCmdStatus + i * layout.cmd_stride;
+            const uint32_t status = base + layout.cmd_status + i * layout.cmd_stride;
             for (unsigned us = 0; (rd32(rsc.va, status) & kCmdComplete) != kCmdComplete && us < 5000; ++us) IODelay(1);
             if ((rd32(rsc.va, status) & kCmdComplete) != kCmdComplete) {
                 error = 0x400 + (int32_t)(rail * 3 + i);
@@ -357,12 +376,13 @@ bool setupRails() {
         // Drain a late completion before clearing any TCS registers.
         for (unsigned us = 0; !rd32(rsc.va, base + layout.status) && us < 5000; ++us) IODelay(1);
         if (!rd32(rsc.va, base + layout.status)) return fail(2, 0x500 + (int32_t)rail);
-        const unsigned done = qcom_rpmh_finish(&layout, kActiveTcs, writes, 16);
+        const unsigned done = qcom_rpmh_finish(&layout, kActiveTcs, writes, 20);
         for (unsigned i = 0; i < done; ++i) wr32(rsc.va, kRscTcs + writes[i].offset, writes[i].value);
         if (error) return fail(2, error);
     }
-    const bool wake = channels >= kFirstWakeTcs + kWakeTcsCount && programWake(rsc.va, layout, slots, addresses, values);
-    IOLog("UKE KBD: ldob22=3300mV(0x%x) ldob23=1800mV(0x%x) wake=%u\n", addresses[0][0], addresses[1][0], wake);
+    if (!gKb->wakeProgrammed && channels >= kFirstWakeTcs + kWakeTcsCount)
+        gKb->wakeProgrammed = programWake(rsc.va, layout, slots, addresses, values);
+    IOLog("UKE KBD: ldob22=3300mV(0x%x) ldob23=1800mV(0x%x) wake=%u\n", addresses[0][0], addresses[1][0], gKb->wakeProgrammed);
     return true;
 }
 
@@ -394,8 +414,17 @@ bool setupBus() {
     constexpr uint32_t kRateMask = 0x371f, kTcxoDiv1 = 1;
     const uint32_t proto = (rd32(se, GENI_FW_REVISION) >> 8) & 0xff;
     native_keyboard_stats[2] = (int32_t)(proto << 24 | (rd32(se, GENI_CLK_CFG) & 0xffffff));
-    if (proto != GENI_PROTO_I2C || (rd32(se, GENI_IF_DISABLE) & 1u) || (rd32(se, 0x40) & 0x1001u))
+    if (proto != GENI_PROTO_I2C || (rd32(se, GENI_IF_DISABLE) & 1u) || (rd32(se, 0x40) & 0x1000u))
         return fail(3, (int32_t)(0x200 | proto));
+    // SE3 is exclusive. Quiesce a stranded master on cold boot too, but
+    // only after validating the clocks, protocol and secondary sequencer.
+    const auto irq = IOSimpleLockLockDisableInterrupt(kb->busLock);
+    wr32(se, GENI_M_IRQ_EN, 0);
+    wr32(se, GENI_TX_WATERMARK, 0);
+    if (mainCommandActive()) wr32(se, GENI_M_CMD_CTRL, GENI_CMD_CTRL_ABORT);
+    IOSimpleLockUnlockEnableInterrupt(kb->busLock, irq);
+    for (unsigned i = 0; i < 20 && mainCommandActive(); ++i) IOSleep(1);
+    if (mainCommandActive()) return fail(3, GeniErrBusy);
     unsigned level = 0;
     if (rd32(rcg, kDfsCommand) & 1u) {
         while (level < kDfsLevels && (rd32(rcg, kDfsPerfConfig + 4 * level) & kRateMask) != kTcxoDiv1) ++level;
@@ -442,6 +471,11 @@ void setupInterrupts() {
                          (1u << 2) | kIntrPolarity | kIntrRawStatus;
     wr32(pin(PinIrq), kIntrCfg, cfg);
     wr32(pin(PinIrq), kIntrStatus, 0);
+    if (kb->interruptsSetup) {
+        if (kb->gpioInterrupt) wr32(pin(PinIrq), kIntrCfg, cfg | kIntrEnable);
+        return;
+    }
+    kb->interruptsSetup = true;
     if (armcpu_spi_attach) {
         for (unsigned tries = 0; tries < 20; ++tries) {
             busRc = armcpu_spi_attach(kSeIntid, false, busIrq, nullptr, nullptr, nullptr);
@@ -688,7 +722,7 @@ void detachCover() {
     kb->attached = false;
     publishLid(false);
     kb->service.statePending = false;
-    kb->service.powerDue = UINT64_MAX;
+    kb->service.powerDue = nowMs() + 1000;
     kb->hidRetry = 0;
     if (IOService *hid = kb->hid) {
         kb->hid = nullptr;
@@ -717,7 +751,7 @@ void readHall(bool immediate = true) {
         if (!enabled) releaseInputs();
         if (kb->hid) sheng_keyboard_cover_enable(kb->hid, enabled);
         kb->service.statePending = true;
-        kb->service.powerDue = kb->attached && enabled ? nowMs() : UINT64_MAX;
+        kb->service.powerDue = enabled ? nowMs() : UINT64_MAX;
     }
     publishLid(kb->attached && kb->lid);
 }
@@ -820,8 +854,14 @@ void handleReport(const Wn8030Frame &f, bool acceptInput) {
         }
         break;
     case Wn8030Attach:
+        if (f.attached >= 0) kb->pendingPower = false;
         if (f.attached == 1 && !kb->attached) attachCover();
         else if (f.attached == 0 && kb->attached) detachCover();
+        else if (f.attached < 0 && !kb->pendingPower) {
+            kb->pendingPower = true;
+            const uint64_t due = nowMs() + 500;
+            if (kb->service.powerDue > due) kb->service.powerDue = due;
+        }
         break;
     case Wn8030Accel:
         native_keyboard_accel[0] = f.x; native_keyboard_accel[1] = f.y; native_keyboard_accel[2] = f.z;
@@ -893,26 +933,44 @@ int handleFrame(bool acceptInput = true) {
 bool recoverController() {
     Keyboard *kb = gKb;
     releaseInputs();
-    IOLog("UKE KBD: controller recovery fifo_failures=%u bus=0x%x\n",
-          kb->service.readFailures, native_keyboard_stats[13]);
-    if (!setupClocks()) return false;
-    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(kb->busLock);
-    wr32(kb->se.va, GENI_M_IRQ_EN, 0);
-    wr32(kb->se.va, GENI_TX_WATERMARK, 0);
-    if (mainCommandActive()) wr32(kb->se.va, GENI_M_CMD_CTRL, GENI_CMD_CTRL_ABORT);
-    IOSimpleLockUnlockEnableInterrupt(kb->busLock, state);
-    for (unsigned i = 0; i < 20 && mainCommandActive(); ++i) IOSleep(1);
-    if (!setupBus()) return false;
-    const uint32_t announced = __atomic_load_n(&kb->mcuIrqs, __ATOMIC_ACQUIRE);
-    if (handleFrame() >= 0 && (kb->frame[0] & 0x7fu) == 0x57) {
-        kb->service.seen = announced;
-        IOLog("UKE KBD: GENI recovered with running MCU\n");
-    } else {
+    const bool retry = kb->running || kb->service.recoveryTries;
+    kb->pendingPower = false;
+    if (kb->resuming && !setupPins()) return false;
+    stage(2);
+    if (!setupRails()) return false;
+    IOSleep(20);
+    stage(3);
+    if (!setupClocks() || !setupBus()) return false;
+    stage(4);
+    setupInterrupts();
+    if (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE)) return false;
+    readHall();
+    stage(5);
+    bool live = false;
+    if (kb->running) {
+        setControllerAwake(true);
+        IOSleep(25);
+        const uint32_t announced = __atomic_load_n(&kb->mcuIrqs, __ATOMIC_ACQUIRE);
+        // Probe even without an IRQ. Ignore pre-sleep input, but consume
+        // attach/detach events. An empty FIFO can NACK on a healthy MCU.
+        const int frame = handleFrame(!kb->resuming);
+        if (frame >= 0) kb->service.seen = announced;
+        live = ((frame < 0 && kb->service.readFailures < 3) ||
+                (frame >= 0 && (kb->frame[0] & 0x7fu) == 0x57)) &&
+               control(WN8030_CMD_KEYBOARD_POWER, 1);
+    }
+    if (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE)) return false;
+    if (!live) {
+        kb->running = false;
         kb->authentication.reset();
         if (!startController()) return false;
     }
+    kb->running = true;
+    kb->resuming = false;
     invalidateOutput();
-    bump(18);
+    if (retry) bump(18);
+    native_keyboard_stats[19] = level(PinStatus);
+    native_keyboard_stats[1] = 0;
     stage(7);
     return true;
 }
@@ -923,7 +981,9 @@ struct KeyboardIO {
     bool attached() const {return gKb->attached;}
     int read() const {return handleFrame();}
     void consumed(uint32_t seen) const {native_keyboard_stats[5] = (int32_t)seen;}
-    void power() const {if (gKb->attached && gKb->inputEnabled) control(WN8030_CMD_KEYBOARD_POWER, 1);}
+    bool power() const {
+        return !gKb->inputEnabled || control(WN8030_CMD_KEYBOARD_POWER, 1);
+    }
     bool apply() const {return applyInputState();}
     void release() const {releaseInputs();}
     bool recover() const {return recoverController();}
@@ -949,21 +1009,11 @@ void notePowerChange() {
     if (kb->diagnostic && wasAsleep)
         IOLog("UKE KBD RESUME: irq_delta=%u pending=%u pin=%u\n", beforeWake - kb->sleepIrqs,
               rd32(pin(PinIrq), kIntrStatus) & 1u, unsigned(level(PinIrq)));
-    setControllerAwake(true);
-    IOSleep(25);
-    readHall();
-    invalidateOutput();
-    kb->service.readDue = kb->service.outputDue = 0;
-    kb->service.readFailures = 0;
-    kb->service.powerDue = kb->attached ? nowMs() : UINT64_MAX;
-    kb->service.pollDue = nowMs() + KeyboardService::pollMs;
-    kb->service.statePending = kb->attached;
-    if (kb->service.recovering || !setupClocks() || !setupBus()) {
-        kb->service.recovering = true;
-        kb->service.recoveryDue = nowMs();
-    } else if (kb->service.seen != beforeWake) {
-        if (handleFrame(false) >= 0) kb->service.seen = beforeWake;
-    }
+    kb->authentication.reset();
+    kb->resuming = true;
+    kb->service.recovering = true;
+    kb->service.recoveryTries = 0;
+    kb->service.recoveryDue = nowMs();
 }
 
 // Bounded passive telemetry. No key usages, contact coordinates or buffer
@@ -1006,12 +1056,25 @@ void keyboardDiagnostic() {
     }
 }
 
+// Platform sleep registration depends on the power button and boot policy.
+// Subscribe independently so ordinary PM sleep cycles reach this worker too.
+IOReturn keyboardPower(void *, void *, UInt32 message, IOService *, void *, vm_size_t) {
+    uke_sleep_keyboard(message);
+    return kIOReturnSuccess;
+}
+
 void serve() {
     Keyboard *kb = gKb;
     KeyboardIO io;
     kb->hallPoll = nowMs() + kHallPollMs;
-    kb->service.pollDue = nowMs();
+    kb->service.recovering = true;
+    uint64_t nextRegistration = 0;
     for (;;) {
+        if (!kb->sleepInterest && nowMs() >= nextRegistration) {
+            if (IOService::getPMRootDomain())
+                kb->sleepInterest = registerSleepWakeInterest(keyboardPower, nullptr, nullptr);
+            nextRegistration = nowMs() + 1000;
+        }
         notePowerChange();
         if (kb->asleep) {
             // Keep polling the Hall GPIOs during DarkWake so a quick lid-open
@@ -1023,7 +1086,7 @@ void serve() {
             else thread_block(THREAD_CONTINUE_NULL);
             continue;
         }
-        if (!kb->gpioInterrupt) tlmmIrq(nullptr);
+        if (kb->interruptsSetup && !kb->gpioInterrupt) tlmmIrq(nullptr);
         const uint64_t now = nowMs();
         if (now >= kb->hallPoll) {
             readHall(false);
@@ -1039,14 +1102,22 @@ void serve() {
         }
         kb->service.step(io);
         KeyboardAuthIO auth;
-        if (!kb->service.recovering) kb->authentication.step(auth);
-        keyboardDiagnostic();
-        if (kb->hidRetry && nowMs() >= kb->hidRetry) publishCover();
+        if (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE)) continue;
+        if (!kb->service.recovering) {
+            kb->authentication.step(auth);
+            keyboardDiagnostic();
+            if (kb->attached && kb->hid && kb->hid->isInactive()) {
+                kb->hid->release();
+                kb->hid = nullptr;
+                kb->hidRetry = nowMs();
+            }
+            if (kb->attached && kb->hidRetry && nowMs() >= kb->hidRetry) publishCover();
+        }
         const uint64_t next = kb->service.deadline(nowMs(), io.irqs());
         uint64_t due = next < kb->hallPoll ? next : kb->hallPoll;
         const uint64_t current = nowMs();
         if (!kb->gpioInterrupt && due > current + kGpioPollMs) due = current + kGpioPollMs;
-        if (kb->hidRetry && kb->hidRetry < due) due = kb->hidRetry;
+        if (!kb->service.recovering && kb->hidRetry && kb->hidRetry < due) due = kb->hidRetry;
         assert_wait_deadline((event_t)&gWake, THREAD_UNINT, deadlineMs(due > current ? (uint32_t)(due - current) : 1));
         if (kb->service.deadline(nowMs(), io.irqs()) <= nowMs() ||
             kb->outputSeen != __atomic_load_n(&kb->outputRequests, __ATOMIC_ACQUIRE) ||
@@ -1058,32 +1129,20 @@ void serve() {
 
 void keyboardThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "keyboard");
-    Keyboard *kb = gKb;
     stage(1);
-    if (!setupPins()) return;
+    for (unsigned delay = 250; !setupPins(); ) {
+        IOSleep(delay);
+        if (delay < 8000) delay *= 2;
+    }
 #if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
     const bool sensorPersonality = registerCoverSensorPersonality();
-    if (sensorPersonality) kb->coverSensor = createHid(true);
-    IOLog("UKE KBD: Smart Cover personality=%u sensor=%u\n", sensorPersonality, kb->coverSensor != nullptr);
+    if (sensorPersonality) gKb->coverSensor = createHid(true);
+    IOLog("UKE KBD: Smart Cover personality=%u sensor=%u\n", sensorPersonality, gKb->coverSensor != nullptr);
 #endif
-    readHall();
-    stage(2);
-    if (!setupRails()) return;
-    IOSleep(20);
-    stage(3);
-    if (!setupClocks() || !setupBus()) return;
-    stage(4);
-    setupInterrupts();
     readHall();
     sheng_keyboard_cover_output_sink(ledRequest, nullptr);
     sheng_keyboard_cover_backlight_sink(backlightRequest, nullptr);
     sheng_keyboard_cover_mic_mute_sink(micMuteRequest, nullptr);
-    stage(5);
-    if (startController()) stage(7);
-    else {
-        kb->service.recovering = true;
-        kb->service.recoveryDue = nowMs() + 1000;
-    }
     serve();
 }
 }  // namespace

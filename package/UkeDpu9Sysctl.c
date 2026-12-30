@@ -418,3 +418,60 @@ static int uke_iris_sysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_iris, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, uke_iris_sysctl, "A", "Cached Iris self-test and VideoToolbox counters");
+
+/* Cached words only. No service lookup, bus access or driver callbacks.
+ * Individual loads are atomic, but counters may advance during a read. */
+extern volatile int32_t native_keyboard_stats[21] __attribute__((weak_import));
+extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
+extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
+extern volatile int32_t native_charge_port_stats[6] __attribute__((weak_import));
+
+#define CACHE_WORD(a, i) ((a) ? __atomic_load_n(&(a)[i], __ATOMIC_RELAXED) : 0)
+static int uke_kb_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    char buf[768];
+    int32_t k[21], h[6];
+    for (unsigned i = 0; i < 21; ++i) k[i] = CACHE_WORD(native_keyboard_stats, i);
+    for (unsigned i = 0; i < 6; ++i) h[i] = CACHE_WORD(native_keyboard_hid_stats, i);
+    const int n = snprintf(buf, sizeof buf,
+        "stage=%d detail=%d engine=%x rom=%x load_ms=%d irq=%u frames=%u reports=%x "
+        "attach=%x hall=%x enabled=%d i2c_errors=%u geni_irq=%u bus=%x commands=%u "
+        "auth_other=%x palms=%u irq_mask=%x recoveries=%u status=%d asleep=%d "
+        "hid_started=%u hid_in=%u hid_errors=%u hid_out=%u hid_features=%u hid_last=%x",
+        k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k[8], k[9], k[10], k[11],
+        k[12], k[13], k[14], k[15], k[16], k[17], k[18], k[19], k[20],
+        h[0], h[1], h[2], h[3], h[4], h[5]);
+    if (n < 0 || (size_t)n >= sizeof buf) return EOVERFLOW;
+    return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_kb, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, uke_kb_sysctl, "A", "Cached WN8030 and cover HID counters");
+
+static int uke_batt_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    char buf[768];
+#define BAT(i) CACHE_WORD(native_battery_stats, i)
+#define CHG(i) CACHE_WORD(native_charger_stats, i)
+#define AUTH(i) CACHE_WORD(native_charger_auth_stats, i)
+#define PORT(i) CACHE_WORD(native_charge_port_stats, i)
+    const int flags = CHG(13);
+    const int n = snprintf(buf, sizeof buf,
+        "stage=%d cycle=%u pct=%d mv=%d ma=%d temp=%d flags=%x online=%d ut=%d adapter=%d rt=%d "
+        "lim_ma=%d max_ma=%d vbus_mv=%d vbus_ma=%d tl=%d max_w=%d apdo_w=%d suspended=%d "
+        "fastchg=%d ucsi=%d otg=%d connector=%x pdv=%d ffc=%d mipps=%d/%d/%x/%x host=%d result=%d",
+        BAT(0), BAT(6), BAT(1), BAT(2), BAT(3), BAT(4), BAT(5), CHG(0), CHG(1), CHG(2), CHG(3),
+        CHG(4), CHG(5), CHG(6), CHG(7), CHG(10), CHG(12), PORT(5), (flags & 0x800) ? !!(flags & 8) : -1,
+        PORT(0), PORT(1), PORT(2), PORT(3), (flags & 0x400) ? !!(flags & 4) : -1, PORT(4),
+        AUTH(0), AUTH(5), AUTH(14), AUTH(15), AUTH(12), AUTH(2));
+#undef PORT
+#undef AUTH
+#undef CHG
+#undef BAT
+    if (n < 0 || (size_t)n >= sizeof buf) return EOVERFLOW;
+    return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+#undef CACHE_WORD
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_batt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, uke_batt_sysctl, "A", "Cached PMIC battery, USB-C and MiPPS status");

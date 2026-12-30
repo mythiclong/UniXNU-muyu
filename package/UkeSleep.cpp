@@ -23,7 +23,6 @@ extern "C" void uke_backlight_power_blank(void) __attribute__((weak_import));
 extern "C" void uke_backlight_power_unblank(void) __attribute__((weak_import));
 extern "C" void uke_backlight_lid(bool closed) __attribute__((weak_import));
 extern "C" void muyu_audio_suspend(bool) __attribute__((weak_import));
-extern "C" void uke_sleep_keyboard(unsigned message) __attribute__((weak_import));
 extern "C" bool uke_keyboard_lid_closed(void) __attribute__((weak_import));
 extern "C" bool uke_keyboard_lid_opened(void) __attribute__((weak_import));
 extern "C" void uke_wifi_ahb_wake(void);
@@ -204,7 +203,7 @@ IOReturn audioSleepWake(void *, void *, UInt32 message, IOService *, void *, vm_
 }
 
 IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_t) {
-    if (uke_sleep_keyboard) uke_sleep_keyboard(message);
+    // KeyboardProbe registers its own PM interest even without platform-sleep.
     switch (message) {
     case kIOMessageSystemWillSleep:
         __atomic_store_n(&gSleepActive, true, __ATOMIC_RELEASE);

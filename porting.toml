@@ -152,6 +152,7 @@ findings = ["muyu: Tianma o81, 3200x2136. The o82 notes below are historical uke
   "muyu 2026-12-29 operator capture with IRQ-based VM drain waits, macOS 27.3 Edge resize and scroll. CPU TTBR0 mode recorded 622 drains (139 >=8 ms), 2456262 us blocked of 2475790 us draining, about 2700000 us submitting, 2044 deadline rechecks in 2264 blocks and 426 of 1587 fence waits >=8 ms. Operator reported temperature fell from 51.8 C to 45.8 C. CP switching remains host-tested only.",
   "muyu 2026-12-29 operator capture after compositor DCVS hints, before IRQ-based VM drain waits. macOS 27.3 Edge resize and scroll at vsync=120 recorded 1890 direct latches, 1332 fence waits totaling 8955661 us, 754 waits >=8 ms, 75 pending and 3 ready watchdog rechecks. At top OPP in 1584 of 1601 pending samples. CPU TTBR0 mode recorded 1606 drains totaling 5590841 us, 330 >=8 ms, against 6120 submissions totaling 6195991 us. This run predates the IRQ drain change.",
   "muyu 2026-12-29 operator baseline before compositor DCVS hints, macOS 27.3 Edge session at vsync=120. 2505 direct presents and latches, 1730 waits totaling 15185344 us, 732 waits >=8 ms, 661 pending and 1 ready watchdog rechecks, 10090561 us cumulative latch time, zero fallback. DPU9 ready in mode 2 with zero UBWC entries and flips. The single idle sample (500 MHz, 0% busy, 43.7 C, zero thermal caps) does not establish the active clock. Compare against the subsequent Edge capture using workload deltas.",
+  "muyu 2026-12-30 owner report, revision unknown. ShengKeyboardCover absent after battery depletion with keyboard=1 uke-mt2=0. Sleep could also lose the cover through reattachment. Host retries passed. Verify stage=7, attach and hid_in via kern.unixnu_kb on hardware.",
   "muyu 2026-12-28, Pass 2: 6 GiB visible and usable; UBWC ready, mode 2, no registered entries or compressed flips at sampling. No physical refresh or FPS measurement. Pass 3 adds read-only kern.unixnu_display; compare latches, direct/GPU/CPU paths and long waits under motion.",
   "muyu 2026-12-28, operator baseline after GPU IRQ forwarding: Edge opened natively with vm-align-16k=1. Desktop: 540 presents, 327 waits, 14 waits >=8 ms, 930256 us total. Edge scroll delta: 1197 presents, 1076 waits, 863 waits >=8 ms, 17812696 us total, 2105 fence IRQs, 978 watch wakes, 791 watchdog callbacks. Sample: 44.9 C, therm_caps=0. Watch callbacks are not unique waits. These results predate the live recheck and DCVS changes; repeat with timeout_pending and timeout_ready deltas before attributing stalls or claiming improvement.",
   "The present chain resolved the overlay layer and put real UI on screen (white lock screen, home indicator, swipe prompt).",
@@ -209,7 +210,7 @@ evidence = [
 id = "input"
 status = "device-verified"
 components = ["ShengHidInput", "ShengNovatekTouch", "QcomGeniSpi"]
-paths = ["drivers/NativeNovatekTouch/**", "package/TouchProbe.cpp", "package/HidInputProbe.cpp", "package/KeyboardProbe.cpp", "package/KeyboardCover.cpp", "package/KeyboardAuthFirmware.json", "package/UkeQteeAuth.inc", "scripts/gen-touch-firmware.py", "scripts/test-touch-firmware.py"]
+paths = ["drivers/NativeNovatekTouch/**", "package/TouchProbe.cpp", "package/HidInputProbe.cpp", "package/KeyboardProbe.cpp", "package/KeyboardService.h", "package/UkeSleep.cpp", "package/KeyboardCover.cpp", "package/KeyboardAuthFirmware.json", "package/UkeQteeAuth.inc", "scripts/gen-touch-firmware.py", "scripts/test-touch-firmware.py"]
 inputs = ["Novatek NT36532 (muyu o81 firmware, csot and tm variants) over Qcom Geni SPI.",
   "HID delivery through the workloop (NativeHidInput runAction on the touch thread)."]
 configuration = ["60x40 scan geometry; TLMM per-GPIO base 0x0f100000; poll mode frames flow after first valid frame type 4.",
@@ -218,6 +219,7 @@ procedure = ["Boot with the touch diagnostics and read the UKE TCH counters."]
 findings = ["muyu: MUYU_TOUCH_PANEL=csot or tm requires the selected o81 firmware at generation time. Host tests use synthetic inputs. File selection and length do not establish CSOT operation under macOS.",
   "muyu: the host half-column step reaches the raw centroid on the first scan. The low-pass output enters the tested interval on the third scan with the same tracking ID.",
   "muyu: the o81 touch image, cmd-db rail lookup and QTEE devauth guard are specific to this setup. Validate native MT2 independently of the daily pointer path.",
+  "muyu 2026-12-30 owner report, revision unknown. ShengKeyboardCover absent after battery depletion with keyboard=1 uke-mt2=0. Sleep could also lose the cover through reattachment. Host retries passed. Verify stage=7, attach and hid_in via kern.unixnu_kb on hardware.",
   "muyu 2026-12-28, Pass 2: operator verified cover input beyond seven minutes, immediate input after wake and reliable single-click with uke-mt2=0. Key-triggered wake and banner dismissal remain unresolved; compare kbd-diag=1 resume IRQ deltas with and without a key press before enabling a wake source.",
   "Full bring-up runs on device through stage 4: firmware download CRC-ok and scanning 60x40.",
   "The v3 argument set is sheng-fb-gpu=0 plus offline-legacy-base-present=1; the desktop-era fb-gpu=1 hangs identically."]
@@ -281,7 +283,8 @@ inputs = ["muyu SM8635, owner AW88261 ACF, four amplifiers on QUP1 SE3, ADSP Aud
 configuration = ["adsp=2 enables silent probe. The TDM-LPAIF_VA-RX-PRIMARY sink uses four 32-bit slots at 48 kHz. The HAL exposes stereo output only."]
 procedure = ["Run tools/muyu-audio/run.sh, python3 scripts/check-wcn-power.py and hal/build.sh.",
              "Read sysctl -n kern.unixnu_audio before playback, while playing at low volume, after stopping and after sleep."]
-findings = ["Owner subsequently confirmed quad AW88261 speaker playback on muyu. Revision unavailable.",
+findings = ["muyu 2026-12-30 owner reports intermittent l7b=-5. Host injection verified bounded EIO retries at 10, 20 and 40 ms. Hardware confirmation pending.",
+            "Owner subsequently confirmed quad AW88261 speaker playback on muyu. Revision unavailable.",
             "Owner-supplied Phase 2B first boot on muyu, 2026-12-29, build revision unavailable. ADSP/SPF and both TDM graphs opened. All four AW88261 IDs and EFUSE calibration readbacks matched. The explicit QAIF clock command failed before any DMA. The DSP reply status was not captured.",
             "On the later BT01 boot the owner reported adsp_stage=13 adsp_err=0 glink=0 spf=0 worker_stage=10 worker_err=-12 l7b=-5 before amplifier detection. The host test reproduced EIO by failing a redundant L7B vote. Reuse of an acknowledged 1800 mV vote passed concurrent acquisition tests. The device failure mechanism and fix still need confirmation.",
             "adsp_stage=13 adsp_err=0 glink=1 spf=1 worker_stage=13 worker_err=-15 l7b=1 ack=f ids=2113/2113/2113/2113 configured=f calibrated=f smmu=3 prm=3 tdm_hz=0 graph_open=3 mapped=1 pll=0 sysst_valid=0 sysst=0000/0000/0000/0000 fault=0 mute=f dma_submitted=0 dma_completed=0 dma_timeouts=0 dma_underruns=0 write_status=0 cleanup_err=0 service=0"]
@@ -297,13 +300,14 @@ evidence = [
 id = "power"
 status = "device-verified"
 components = ["Adreno740", "AppleKeyStoreState"]
-paths = ["board.toml", "scripts/build-sheng-platform-power.py", "package/ShengBattmgr.c"]
+paths = ["board.toml", "scripts/build-sheng-platform-power.py", "package/ShengBattmgr.c", "package/ShengBattmgr.h", "package/ShengBattery.cpp", "package/UkeDpu9Sysctl.c", "package/tests/test_muyu_field.py"]
 inputs = ["PMGR power policy and the GMU voltage/clock voting over the AOSS/RPMH path.",
   "Hardware watchdog policy (sheng-disable-watchdogd=1) and the gh_virt_wdt pet."]
 configuration = ["Kernel arguments sheng-pmgr=2 sheng-lite=1 sheng-aks=1 sheng-disable-watchdogd=1.",
   "GMU core 220 MHz / hub 200 MHz with the validated vote sequence."]
 procedure = ["Boot the staged power modes and read the GX/S0 heartbeat rows."]
 findings = ["muyu: the operator reports live battery updates. A type-notify board message (opcode 0x50) now schedules a refresh alongside the standard notification.",
+  "muyu 2026-12-30 owner log cycle 188, revision unknown. USB SDP 4991 mV/447 mA, limit 900 mA, battery 3984 mV/-2903 mA, pdv=0 ffc=0 tl=0. Verify charge-only UCSI and PD sink status via kern.unixnu_batt. Fast charging and overnight drain remain unverified.",
   "Mode 8 passed: GX off/on and the perf vote acked with the heartbeat H0.. every 2 s.",
   "The scm secure-watchdog path is a dead end; the gh_virt_wdt pet is accepted and disable is refused."]
 completion = ["GPU power states transition and the board keeps running with the watchdog policy applied."]

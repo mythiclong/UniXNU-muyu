@@ -24,6 +24,7 @@
 #ifdef MUYU_AW88261
 #include "MuyuAw88261.h"
 #include "WcnPower.h"
+#include <sys/errno.h>
 constexpr bool kMuyu = true;
 #else
 constexpr bool kMuyu = false;
@@ -1163,13 +1164,24 @@ void stopEndpoint(Aw88261::Quad &amps, bool started) {
     gAudio.inFlight = gAudio.pendingMask = 0;
 }
 
+int acquireAudioRail() {
+    // The vote returns positive errno and drops the shared RPMh lock
+    // before we sleep. A concurrent radio vote may satisfy this retry.
+    int rc = muyu_audio_l7b_get();
+    for (unsigned delay = 10; rc == EIO && delay <= 40; delay *= 2) {
+        IOSleep(delay);
+        rc = muyu_audio_l7b_get();
+    }
+    return rc;
+}
+
 bool silentProbe(Aw88261::Quad &amps) {
     auto &diag = native_audio_diag;
     bool started = false;
     auto run = [&]() -> int {
         audioSet(diag.stage, 10);
         if (!prepareAmpBus()) return -11;
-        int rc = muyu_audio_l7b_get();
+        const int rc = acquireAudioRail();
         audioSet(diag.rail, (uint32_t)(rc ? -rc : 1));
         if (rc) return -12;
         const bool all = amps.detect();

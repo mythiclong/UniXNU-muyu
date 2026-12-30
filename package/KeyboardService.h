@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// WN8030 recovery requires an IRQ-backed read failure. Background reads and
+// IRQ-backed read failures or failed power writes trigger recovery. Background reads and
 // output requests have independent deadlines; a busy LED cannot stall input.
 #ifndef UKE_KEYBOARD_SERVICE_H
 #define UKE_KEYBOARD_SERVICE_H
@@ -7,7 +7,7 @@
 
 struct KeyboardService {
     static constexpr uint32_t followupPowerMs = 12000, pollMs = 12000, retryMs = 100, drainBudget = 16;
-    uint32_t seen = 0, readFailures = 0, recoveryTries = 0;
+    uint32_t seen = 0, readFailures = 0, powerFailures = 0, recoveryTries = 0;
     uint64_t powerDue = UINT64_MAX, pollDue = UINT64_MAX, readDue = 0, outputDue = 0, recoveryDue = 0;
     bool statePending = false, recovering = false;
 
@@ -20,7 +20,8 @@ struct KeyboardService {
                 return;
             }
             recovering = false;
-            recoveryTries = readFailures = 0;
+            recoveryTries = readFailures = powerFailures = 0;
+            powerDue = io.now() + followupPowerMs;
             readDue = outputDue = 0;
             pollDue = io.now();
             statePending = io.attached();
@@ -62,8 +63,18 @@ struct KeyboardService {
         // The accessory has its own idle timer. Keep the upstream 12-second
         // power vote independent of FIFO polling and output retries.
         if (io.now() >= powerDue) {
-            powerDue = io.attached() ? io.now() + followupPowerMs : UINT64_MAX;
-            if (io.attached()) io.power();
+            // A pending cover may never announce ready until the tablet
+            // requests power. A command ACK alone cannot establish attach.
+            if (io.power()) {
+                powerFailures = 0;
+                if (!io.attached()) pollDue = io.now() + retryMs;
+                powerDue = io.now() + followupPowerMs;
+            } else if (++powerFailures >= 3) {
+                io.release();
+                recovering = true;
+                recoveryDue = io.now() + 1000;
+                return;
+            } else powerDue = io.now() + 500;
         }
         if (statePending && io.now() >= outputDue) {
             if (io.apply()) {

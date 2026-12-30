@@ -10,6 +10,8 @@
 #include "BootResetCore.h"
 #include "WcnPower.h"
 
+extern "C" IOLock *muyu_rpmh_tcs_lock(void);
+
 namespace {
 struct Window {
     IOMemoryMap *map;
@@ -218,6 +220,10 @@ bool submitTcs(const Window &rsc, unsigned tcsIndex, const uint32_t *addr, const
         }
         if ((r32(rsc, off) & kCmdDoneMask) != kCmdDoneMask) { ok = false; break; }
     }
+    // Do not clear a command that timed out but is still executing. A
+    // later retry must observe idle before reprogramming the same slot.
+    for (unsigned us = 0; us < 5000 && !r32(rsc, base + kTcsStatus); ++us) IODelay(1);
+    if (!r32(rsc, base + kTcsStatus)) return false;
     w32(rsc, base + kTcsCmdEnable, 0);
     w32(rsc, base + kTcsWaitForCmpl, 0);
     w32(rsc, kRscTcsOffset + kIrqClear, 1u << tcsIndex);
@@ -305,6 +311,10 @@ IOLock *wcnLock() {
     }
     return candidate;
 }
+// The keyboard also submits on DRV-2 active TCS 0. Serialize through
+// completion without acquiring a radio ownership vote.
+extern "C" IOLock *muyu_rpmh_tcs_lock(void) { return wcnLock(); }
+
 extern "C" int sheng_wcn_power_get(unsigned radio) {
     if (radio > SHENG_WCN_BLUETOOTH) return EINVAL;
     IOLock *lock = wcnLock();
