@@ -82,7 +82,7 @@ jobs:
 
       - name: tools
         run: |
-          brew install dtc llvm lld cmake ninja mtools unifdef bison pkgconf zstd glslang
+          brew install dtc llvm lld cmake ninja mtools unifdef bison pkgconf zstd glslang shaderc spirv-tools
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           BREW="$(brew --prefix)"
           {
@@ -107,7 +107,7 @@ jobs:
           # Fail fast, naming the tool, before forty minutes of build.
           ok=1
           for t in clang xcodebuild make git python3 ninja cmake dtc fdtget fdtput aea \
-                   compression_tool mformat mcopy ipsw glslangValidator; do
+                   compression_tool mformat mcopy ipsw glslangValidator glslc spirv-val; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
           done
           cargo +1.98.0 --version >/dev/null || { echo 'missing cargo 1.98.0'; ok=0; }
