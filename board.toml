@@ -211,8 +211,10 @@ build = "26C5035r"
 skip_setup = false
 # gpu_addon = false
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
-bluetooth_tool = "scripts/build-bluetooth-userspace.py"
-bluetooth_target = "macos27"
+# First-install CI: the daily menu boots with bluetooth=0, so the Bluetooth userspace addon is not built
+# (its firmware cache is a local input of the device tree and is not available on a hosted runner).
+# bluetooth_tool = "scripts/build-bluetooth-userspace.py"
+# bluetooth_target = "macos27"
 enabled = true
 
 [kernel]
