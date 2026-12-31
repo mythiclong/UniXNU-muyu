@@ -1,0 +1,20 @@
+name: probe-macos15
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-15
+    steps:
+      - name: Inspect toolchain and SDK
+        run: |
+          sw_vers
+          xcrun --sdk macosx --show-sdk-path
+          xcrun --show-sdk-version
+          for t in aea hdiutil rustup cargo xcrun python3; do printf '%s=' "$t"; command -v "$t" || true; done
+          rustup toolchain list
+          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          printf 'int main(void){return 0;}\n' > "$RUNNER_TEMP/probe.c"
+          xcrun clang -target arm64e-apple-macos27.0 -isysroot "$SDK" "$RUNNER_TEMP/probe.c" -o "$RUNNER_TEMP/probe"
+          file "$RUNNER_TEMP/probe"
