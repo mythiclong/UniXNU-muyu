@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """CI helper for the 80 GiB muyu SHNGROOT image.
 
 `tables` reads the three windows (OS, SystemOS, App) from a first-pass
@@ -45,7 +45,7 @@ def entries(header):
         raw = header[24 + 128 * index: 24 + 128 * (index + 1)]
         name = raw[:32].split(b"\0", 1)[0].decode()
         offset, size, block, flags = struct.unpack_from("<QQII", raw, 32)
-        rows.append((name, offset, size, block, flags, raw[48:80]))
+        rows.append((name, offset, size, block, flags, raw[56:88]))
     return version, count, image_bytes, rows
 
 
