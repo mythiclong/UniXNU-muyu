@@ -22,6 +22,10 @@ on:
           # upstream's own 27.3 profile, the identity [ipsw] declares -> uke_defconfig (no archives).
           - macos-27.3-26C5035r
         default: macos-27.3-uke
+      seed_run_id:
+        description: "Run id holding the muyu-macos27-data-seed artifact"
+        required: true
+        default: "52913650547"
 
 permissions:
   contents: read
@@ -32,7 +36,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -118,6 +122,21 @@ jobs:
             echo 'Set the repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device, 8 hex digits.' >&2
             exit 1
           fi
+
+      - name: Download the macOS Data seed
+        uses: actions/download-artifact@v4
+        with:
+          name: muyu-macos27-data-seed
+          run-id: ${{ inputs.seed_run_id }}
+          github-token: ${{ github.token }}
+          path: seed
+
+      - name: Stage the macOS Data seed
+        run: |
+          set -euo pipefail
+          mkdir -p UniXNU/out/uke/macos-27.3-uke/muyu-macos/runtime
+          cp seed/data.dbr UniXNU/out/uke/macos-27.3-uke/muyu-macos/runtime/data.dbr
+          ls -lh seed UniXNU/out/uke/macos-27.3-uke/muyu-macos/runtime/data.dbr
 
       - name: package
         working-directory: device
