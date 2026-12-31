@@ -75,7 +75,8 @@ jobs:
       - name: Check out the device firmware
         uses: actions/checkout@v4
         with:
-          repository: Allenwdk/uefi-uke
+          repository: yym108/uefi-uke
+          ref: ebadfcb97fade460eb3f3aef5bf4e78ef283ee72
           path: uefi-uke
           submodules: recursive
 
