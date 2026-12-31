@@ -82,7 +82,8 @@ jobs:
 
       - name: tools
         run: |
-          brew install dtc llvm lld cmake ninja mtools unifdef bison pkgconf zstd
+          brew install dtc llvm lld cmake ninja mtools unifdef bison pkgconf zstd glslang
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
           BREW="$(brew --prefix)"
           {
             for p in llvm lld bison; do
@@ -106,9 +107,12 @@ jobs:
           # Fail fast, naming the tool, before forty minutes of build.
           ok=1
           for t in clang xcodebuild make git python3 ninja cmake dtc fdtget fdtput aea \
-                   compression_tool mformat mcopy ipsw; do
+                   compression_tool mformat mcopy ipsw glslangValidator; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
           done
+          cargo +1.98.0 --version >/dev/null || { echo 'missing cargo 1.98.0'; ok=0; }
+          rustup component list --toolchain 1.98.0 --installed | grep -q '^rust-src' \
+            || { echo 'missing rust-src for 1.98.0'; ok=0; }
           for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
             [ -x "$BREW/opt/llvm/bin/$t" ] || [ -x "$BREW/opt/lld/bin/$t" ] \
               || { echo "missing tool: $t"; ok=0; }
