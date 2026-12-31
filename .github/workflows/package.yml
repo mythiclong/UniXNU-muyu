@@ -192,8 +192,20 @@ jobs:
         run: |
           set -euo pipefail
           IPSW=$(python3 -c "import tomllib; print(tomllib.load(open('board.toml','rb'))['ipsw']['url'])")
+          WORK=../UniXNU/out/uke/macos-27.3-uke/muyu-macos
+          ROOT_IMG="$WORK/userdata/userdata-root.img"
+          OBJECTS="$GITHUB_WORKSPACE/userdata-objects"
+          # Pass 1: the three windows (OS, SystemOS, App) at their fixed offsets.
           python3 ../UniXNU/unixnu build userdata -D . --ipsw "$IPSW"
-          ls -lh ../UniXNU/out/uke/*/*/userdata/
+          # Derive the vroot block-hash tables from the windows and check them against the signed policy records.
+          python3 tools/ci-shngroot.py tables --root "$ROOT_IMG" --out "$OBJECTS"
+          # Pass 2: the same windows plus the three vroot objects as SHNGROOT v2 data objects.
+          python3 ../UniXNU/unixnu build userdata -D . --ipsw "$IPSW" \
+            --object "OS.vroot=$OBJECTS/OS/hashes.bin" \
+            --object "SystemOS.vroot=$OBJECTS/SystemOS/hashes.bin" \
+            --object "App.vroot=$OBJECTS/App/hashes.bin"
+          python3 tools/ci-shngroot.py verify --root "$ROOT_IMG"
+          ls -lh "$WORK/userdata/"
 
       - name: Compress and split SHNGROOT
         run: |
