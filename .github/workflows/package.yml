@@ -82,13 +82,27 @@ jobs:
 
       - name: tools
         run: |
-          brew install dtc llvm lld cmake ninja mtools unifdef bison pkgconf zstd blacktop/tap/ipsw
+          brew install dtc llvm lld cmake ninja mtools unifdef bison pkgconf zstd
           BREW="$(brew --prefix)"
           {
             for p in llvm lld bison; do
               [ -d "$BREW/opt/$p/bin" ] && echo "$BREW/opt/$p/bin"
             done
           } >> "$GITHUB_PATH"
+          ARCH="$(uname -m)"
+          TOOLS="$RUNNER_TEMP/ipsw"
+          mkdir -p "$TOOLS"
+          if [ "$ARCH" = "arm64" ]; then
+            URL="https://github.com/blacktop/ipsw/releases/download/v3.1.742/ipsw_3.1.742_macOS_arm64.tar.gz"
+          else
+            URL="https://github.com/blacktop/ipsw/releases/download/v3.1.742/ipsw_3.1.742_macOS_x86_64.tar.gz"
+          fi
+          curl -fsSL --retry 3 --max-time 600 --output "$TOOLS/ipsw.tar.gz" "$URL"
+          tar -xzf "$TOOLS/ipsw.tar.gz" -C "$TOOLS" ipsw
+          chmod +x "$TOOLS/ipsw"
+          export PATH="$TOOLS:$PATH"
+          echo "$TOOLS" >> "$GITHUB_PATH"
+          "$TOOLS/ipsw" version
           # Fail fast, naming the tool, before forty minutes of build.
           ok=1
           for t in clang xcodebuild make git python3 ninja cmake dtc fdtget fdtput aea \
