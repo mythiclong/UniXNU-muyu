@@ -81,7 +81,7 @@ jobs:
 
       - name: tools
         run: |
-          brew install dtc llvm lld cmake ninja mtools unifdef bison pkgconf blacktop/tap/ipsw
+          brew install dtc llvm lld cmake ninja mtools unifdef bison pkgconf zstd blacktop/tap/ipsw
           {
             echo "/opt/homebrew/opt/llvm/bin"
             echo "/opt/homebrew/opt/lld/bin"
@@ -157,3 +157,35 @@ jobs:
             UniXNU/out/uke/*/*/payload/payload.img
             UniXNU/out/uke/*/*/kernel/kernel.macho
             UniXNU/out/uke/*/*/package.manifest.json
+
+      - name: Build SHNGROOT userdata image
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          IPSW=$(python3 -c "import tomllib; print(tomllib.load(open('board.toml','rb'))['ipsw']['url'])")
+          python3 ../UniXNU/unixnu build userdata -D . --ipsw "$IPSW"
+          ls -lh ../UniXNU/out/uke/*/*/userdata/
+
+      - name: Compress and split SHNGROOT
+        run: |
+          set -euo pipefail
+          ROOT_IMG=$(ls UniXNU/out/uke/*/*/userdata/userdata-root.img)
+          mkdir -p transfer
+          zstd -T0 -3 --long=27 -f "$ROOT_IMG" -o transfer/shngroot.img.zst
+          split -b 1900000000 transfer/shngroot.img.zst transfer/shngroot.zst.part-
+          cp "$(dirname "$ROOT_IMG")/userdata-root.json" transfer/
+          ls -lh transfer
+
+      - name: Upload SHNGROOT to private transfer release
+        env:
+          GH_TOKEN: ${{ secrets.TRANSFER_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="root-${{ github.run_id }}"
+          echo "$TAG" > transfer/tag.txt
+          gh release create "$TAG" -R mythiclong/muyu-transfer --prerelease --title "$TAG" --notes "temporary SHNGROOT transfer"
+          gh release upload "$TAG" transfer/* -R mythiclong/muyu-transfer --clobber
+          echo "TRANSFER_TAG=$TAG" >> "$GITHUB_STEP_SUMMARY"
